@@ -171,3 +171,20 @@ def bbox_perimeter(boxes, samples_per_edge=16):
     t = np.arange(samples_per_edge)/samples_per_edge
     return (corners[:, :, None, :]*(1-t[None, None, :, None]) +
             np.roll(corners, -1, axis=1)[:, :, None, :]*t[None, None, :, None]).reshape(len(boxes), -1, 2)
+
+
+def mask_bbox(mask):
+    """Tight XYWH bounds of all nonzero binary pixels, including islands.
+
+    Integer, half-open pixel bounds: a single foreground pixel has width/height 1.
+    This computes only the box; it does not fit a circle or change the mask.
+    """
+    mask = np.asarray(mask)
+    if (mask.ndim != 2 or min(mask.shape, default=0) == 0
+            or mask.dtype.kind not in 'buif' or not np.isfinite(mask).all()
+            or np.any((mask != 0) & (mask != 1) & (mask != 255))):
+        raise ValueError('Expected a binary HxW mask (0/1 or 0/255), not logits.')
+    box = cv2.boundingRect((mask != 0).astype(np.uint8))
+    if not box[2] or not box[3]:
+        raise ValueError('Draw or adopt a nonempty mask before fitting its box')
+    return list(map(int, box))

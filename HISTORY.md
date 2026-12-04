@@ -1,5 +1,7 @@
 # Milestones
 
+- 2026-12-04 · Codex. Added the batch comparison workspace and CLI, frame-matched overlays from saved corrections, and a resizable annotation preview. [Usage](docs/USAGE.md#compare-saved-tracks)
+
 Newest entries first. See PROVENANCE.md for the original workspace history.
 
 - 2026-11-11 — Fixed point-track MP4 exports to include review's shared pose

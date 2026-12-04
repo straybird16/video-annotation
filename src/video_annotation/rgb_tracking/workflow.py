@@ -542,6 +542,11 @@ class Processor:
         source = probe_video(video)[0]
         reference = (read_reference(video, source["width"], source["height"], source=source, source_root=self.source_root) if reference is None
                      else validate_reference(reference, video, source["width"], source["height"], source=source))
+        if len(set(reference.get('point_frames', ()))) > 1:
+            from inspect import signature as callable_signature
+            if 'point_frames' not in callable_signature(export_tracks).parameters:
+                raise ValueError('These points start on different frames. Tracking them together requires a '
+                                 'multi-frame predictor. Saved tracks can be reviewed or rendered in Batch render.')
         if reference["frame"] >= source["number_of_frames"]:
             raise ValueError("saved reference frame is outside the source video")
         paths = self.paths_for(video)

@@ -109,7 +109,7 @@ class NativeLayoutTests(unittest.TestCase):
             frames = [owner.annotation_frame, owner.review_frame, owner.pose_frame,
                       owner.sam_frame, owner.mask_review_frame, owner.render_frame]
             self.assertTrue(all(isinstance(frame, ScrollableFrame) for frame in frames))
-            self.assertEqual(tuple(owner.notebook.tabs()), tuple(str(frame) for frame in frames))
+            self.assertEqual(tuple(owner.notebook.tabs()), tuple(str(frame) for frame in [*frames, owner.comparison_frame]))
             self.assertEqual(owner._active_tab, str(owner.annotation_frame))
             self.assertIsNone(owner.review)
             self.assertIsNone(owner.pose_view)

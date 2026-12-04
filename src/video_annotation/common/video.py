@@ -72,22 +72,23 @@ def probe_video(path, *, timing=False, timeout=30.):
     return metadata, boundaries
 
 
-def h264_encoding_args(lossless=False, *, crf=20, preset='veryfast'):
+def h264_encoding_args(lossless=False, *, crf=20, preset='veryfast', fast_decode=False):
     """Portable YUV420 by default; explicit exact RGB avoids chroma subsampling."""
     return ['-c:v','libx264rgb' if lossless else 'libx264', '-preset',preset,
+            *(['-tune','fastdecode'] if fast_decode else []),
             '-qp' if lossless else '-crf','0' if lossless else str(crf),
             '-pix_fmt','bgr24' if lossless else 'yuv420p','-threads','2','-movflags','+faststart']
 
 
 class H264Writer:
     """Stream BGR frames to MP4. lossless=True preserves decoded BGR pixels exactly."""
-    def __init__(self, path, size, fps, *, lossless=False, crf=20, preset='veryfast'):
+    def __init__(self, path, size, fps, *, lossless=False, crf=20, preset='veryfast', fast_decode=False):
         width,height=size
         if width <= 0 or height <= 0 or width % 2 or height % 2 or not np.isfinite(fps) or fps <= 0:
             raise ValueError('H.264 output needs positive even dimensions and positive FPS.')
         command=['ffmpeg','-v','error','-nostdin','-n','-f','rawvideo','-pix_fmt','bgr24',
                  '-s',f'{width}x{height}','-r',str(fps),'-i','-','-an',
-                 *h264_encoding_args(lossless, crf=crf, preset=preset),str(path)]
+                 *h264_encoding_args(lossless, crf=crf, preset=preset, fast_decode=fast_decode),str(path)]
         self.command=command
         self.process=subprocess.Popen(command,stdin=subprocess.PIPE)
 

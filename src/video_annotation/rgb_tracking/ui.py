@@ -168,6 +168,26 @@ def configure_style(root):
               foreground=[('selected', '#165eaa')])
     style.configure('Point.TButton', padding=(10, 7), font=(family, 13))
     style.configure('Point.Title.TLabel', font=(family, 16, 'bold'), padding=(0, 3))
+    ink, accent = '#182b3b', '#006d71'
+    style.configure('Workspace.TNotebook', tabmargins=0, borderwidth=0, padding=0)
+    style.layout('Workspace.TNotebook.Tab', [])
+    style.configure('Mast.TFrame', background=ink)
+    style.configure('Mast.TLabel', background=ink, foreground='#ffffff', font=(family, 16, 'bold'))
+    style.configure('Nav.TButton', font=(family, 12, 'bold'), padding=(14, 8), background=ink,
+                    foreground='#dce7eb', borderwidth=0, relief='flat', anchor='center')
+    style.map('Nav.TButton', background=[('active', '#304658')], foreground=[('active', 'white')])
+    style.configure('Active.Nav.TButton', background='#e0f3ef', foreground='#144f50')
+    style.map('Active.Nav.TButton', background=[('active', '#eaf8f4')], foreground=[('active', '#144f50')])
+    style.configure('Sub.TButton', padding=(10, 4), relief='flat', borderwidth=0, background='#f4f6fa')
+    style.configure('Active.Sub.TButton', background='#dcebe9', foreground='#125956', font=(family, 12, 'bold'))
+    style.configure('Primary.TButton', background=accent, foreground='white', padding=(13, 7),
+                    font=(family, 12, 'bold'), bordercolor=accent, lightcolor=accent, darkcolor=accent)
+    style.map('Primary.TButton', background=[('disabled', '#d5dce3'), ('active', '#00595e')],
+              foreground=[('disabled', '#596875'), ('active', 'white')])
+    style.configure('Section.TLabel', font=(family, 13, 'bold'), foreground=ink)
+    style.configure('Muted.TLabel', foreground='#43596a', font=(family, 11))
+    style.configure('Compare.Treeview', rowheight=42, font=(family, 12), fieldbackground='white')
+    style.map('Compare.Treeview', background=[('selected', '#d2ebe7')], foreground=[('selected', '#123f40')])
     return style
 
 

@@ -18,8 +18,8 @@ def normalize_patches(patches, points, size, base, default_radius=32):
     width, height = size
     out = []
     for point, value in zip(points, patches):
-        if not isinstance(value, dict) or set(value)-{'radius', 'mask'}:
-            raise ValueError('Each point patch accepts radius and optional mask only')
+        if not isinstance(value, dict) or set(value)-{'radius', 'mask', 'bbox_xywh'}:
+            raise ValueError('Each point patch accepts radius, mask and derived bbox_xywh only')
         radius = value.get('radius', default_radius)
         if isinstance(radius, bool) or not isinstance(radius, (int, np.integer)) or not 4 <= radius <= max(size):
             raise ValueError('Point patch radius must be an integer from 4 to the longest image side')
@@ -34,6 +34,14 @@ def normalize_patches(patches, points, size, base, default_radius=32):
             if not clip_to_circle(array.astype(bool), point, radius).any():
                 raise ValueError('Point mask must contain foreground inside its patch circle')
             patch['mask'] = str(mask) if path else array.astype(bool, copy=True)
+            from video_annotation.common.geometry import mask_bbox
+            patch['bbox_xywh'] = mask_bbox(array)
+        elif value.get('bbox_xywh') is not None:
+            box=np.asarray(value['bbox_xywh'],float)
+            if (box.shape!=(4,) or not np.isfinite(box).all() or (box[:2]<0).any()
+                    or (box[2:]<=0).any() or np.any(box[:2]+box[2:]>[width,height])):
+                raise ValueError('Point box must be finite positive in-frame XYWH')
+            patch['bbox_xywh']=box.tolist()
         out.append(patch)
     return out
 
@@ -89,6 +97,8 @@ def persist_patch_masks(patches, points, size, video, *, base=None, reference_fi
                 raise OSError('Could not save point patch mask')
             temporary.replace(path)
         patch['mask'] = os.path.relpath(path, reference_file.parent)
+        from video_annotation.common.geometry import mask_bbox
+        patch['bbox_xywh'] = mask_bbox(mask)
     return values
 
 
@@ -99,6 +109,8 @@ def reference_fingerprint(reference, video):
         if key.startswith('_'):
             del result[key]
     if 'patches' in result:
+        for patch in result['patches']:
+            patch.pop('bbox_xywh', None)  # Derived geometry is not new tracking evidence.
         _, masks = load_patch_regions(reference, video)
         for patch, mask in zip(result['patches'], masks):
             if mask is not None:

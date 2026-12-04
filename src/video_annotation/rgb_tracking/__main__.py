@@ -35,6 +35,8 @@ def nonnegative(value):
 def parser():
     p = argparse.ArgumentParser(description=__doc__, epilog="Locations: --workspace DIR (default: current directory); --models-root DIR (optional model checkouts/weights). Relative file arguments use the current directory.")
     sub = p.add_subparsers(dest="command", required=True)
+    from .comparison_render import add_arguments
+    add_arguments(sub.add_parser('compare', help='compare saved original and corrected overlays across videos'))
     descriptions = {
         "check": "check the TAPNext++ model and runtime",
         "track": "track explicit points in one video",
@@ -578,7 +580,10 @@ def main(argv=None):
     args = p.parse_args(argv)
     try:
         resolve_session_args(args, argv)
-        if args.command == "track":
+        if args.command == "compare":
+            from .comparison_render import command
+            command(args)
+        elif args.command == "track":
             track(args)
         elif args.command in ("annotate", "process"):
             folder_command(args)

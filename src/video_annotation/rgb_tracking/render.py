@@ -73,6 +73,40 @@ def point_groups(tracks, ids, metadata=None):
         raise ValueError('Point rows extend beyond the declared source interval')
 
 
+PALETTE = [(0, 220, 255), (255, 180, 0), (80, 255, 80), (255, 80, 255), (80, 150, 255)]
+
+
+def _object_box_groups(tracks, identities):
+    """Prefer saved geometry; legacy mask references use the shared mask reader."""
+    from ..common.saved_masks import SavedMasks
+    readers = {}
+    with tracks.open(newline='') as stream:
+        for frame, rows in itertools.groupby(csv.DictReader(stream), lambda row: int(row['frame'])):
+            boxes = {}
+            for row in rows:
+                identity = int(row['point_id'])
+                if identity not in identities or row['visible'] != '1':
+                    continue
+                try:
+                    box = np.array([float(row.get('bbox_'+axis, '')) for axis in ('x', 'y', 'w', 'h')])
+                except (TypeError, ValueError):
+                    box = np.full(4, np.nan)
+                if np.isfinite(box).all() and min(box[2:]) > 0:
+                    boxes[identity] = box
+                    continue
+                if row.get('mask'):
+                    reference = json.loads(row['mask'])
+                    path = contained_path(tracks.parent/reference['path'], 'data')
+                    object_id = reference.get('roi_id') if reference['format'] == 'sam2' else reference['object_id']
+                    key = (path.parent, reference['format'], object_id)
+                    if key not in readers:
+                        readers[key] = SavedMasks(path.parent, format=reference['format'], object_id=object_id)
+                    mask = readers[key].load(frame)
+                    if mask is not None and np.asarray(mask, bool).any():
+                        boxes[identity] = np.array(cv2.boundingRect(np.asarray(mask, np.uint8)), float)
+            yield frame, boxes
+
+
 def draw_points(frame, points, source_frame, status_label=None, *, show_invalid=False):
     """Draw native coordinates; invalid markers are diagnostic-only opt-in."""
     result = frame.copy()

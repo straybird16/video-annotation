@@ -30,6 +30,8 @@ arguments remain relative to the current working directory unless absolute.
 An existing Event workspace works directly; no video or annotation migration is
 required. A standalone workspace needs only its own `data/` folder.
 
+**Compare saved tracks.** Open **Batch render** to select videos and original or corrected track versions. The same workflow is available as `video-annotate compare`. [Comparison guide](docs/USAGE.md#compare-saved-tracks)
+
 ## Common commands
 
 Run these from the workspace root, after activating `video-annotation`:

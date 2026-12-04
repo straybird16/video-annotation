@@ -121,7 +121,7 @@ class PointLabeler:
         self.render_options = normalize_render_options(render_options)
         self.root = root or tk.Tk()
         self.root.title("RGB annotation · points, patches and SAM masks")
-        self.root.geometry("1360x950")
+        self.root.geometry(f"{min(1500, self.root.winfo_screenwidth()-48)}x{min(980, self.root.winfo_screenheight()-80)}")
         self.root.protocol("WM_DELETE_WINDOW", self.close)
         from .ui import configure_style, ScrollableFrame, CollapsibleFrame
         self.point_style = configure_style(self.root)
@@ -142,11 +142,30 @@ class PointLabeler:
         self.keyframe_var = tk.StringVar()
         self.motion_status = tk.StringVar()
         self.patch_radius_var, self.patch_status = tk.StringVar(), tk.StringVar()
+        self.label_category_var = tk.StringVar(value='unassigned')
+        self.label_properties_var = tk.StringVar()
+        self.label_tracker_var = tk.StringVar(value='auto')
         self.mask_color_var = tk.StringVar(value=mask_color)
         self.mask_alpha_var = tk.DoubleVar(value=mask_alpha)
         self.mask_visible_var = tk.BooleanVar(value=mask_visible)
         self.controls = []
-        self.notebook = ttk.Notebook(self.root)
+        from .video_browser import VideoToolbar
+        mast = ttk.Frame(self.root, style='Mast.TFrame', padding=(14, 7))
+        mast.pack(fill='x')
+        ttk.Label(mast, text='Video Annotation', style='Mast.TLabel').pack(side='left', padx=(0, 22))
+        self.nav = ttk.Frame(mast, style='Mast.TFrame')
+        self.nav.pack(side='left')
+        self.video_toolbar = VideoToolbar(mast, getattr(controller, 'videos', ()), compact=True,
+            current=lambda: self.controller.video, select=lambda video: self.action(lambda: self.select_video(video)),
+            batch=lambda mode: self.action(lambda: self.start_batch(mode)))
+        self.subnav = ttk.Frame(self.root, padding=(12, 5))
+        self.subnav.pack(fill='x')
+        self.subnav_tabs = ttk.Frame(self.subnav)
+        self.subnav_tabs.pack(side='left')
+        self.title = ttk.Label(self.subnav, style='Section.TLabel', anchor='e', width=28)
+        self.title.pack(side='right', fill='x', expand=True)
+        self._timeline_after, self._updating_timeline = None, False
+        self.notebook = ttk.Notebook(self.root, style="Workspace.TNotebook")
         self.notebook.pack(fill="both", expand=True)
         self.annotation_frame = ScrollableFrame(self.notebook)
         annotation_parent = self.annotation_frame.body
@@ -159,57 +178,103 @@ class PointLabeler:
         self.notebook.add(self.review_frame, text="Review tracks")
         self.notebook.add(self.pose_frame, text="Refine pose")
         self.notebook.add(self.sam_frame, text="SAM objects")
-        self.notebook.add(self.mask_review_frame, text="Review masks")
+        self.notebook.add(self.mask_review_frame, text="Review object track")
         self.notebook.add(self.render_frame, text="Render settings")
+        self.comparison_frame = ttk.Frame(self.notebook)
+        self.notebook.add(self.comparison_frame, text='Compare versions')
+        self.comparison = None
+        self._workspaces = {
+            'Annotate': [('Points & patches', self.annotation_frame), ('Object masks', self.sam_frame)],
+            'Review': [('Point tracks', self.review_frame), ('Object tracks', self.mask_review_frame),
+                       ('Refine pose', self.pose_frame)],
+            'Batch render': [('Compare versions', self.comparison_frame)],
+            'Settings': [('Tracking & overlays', self.render_frame)],
+        }
+        self._last_tab = {group: items[0][1] for group, items in self._workspaces.items()}
+        self.nav_buttons = {}
+        for name in self._workspaces:
+            button = ttk.Button(self.nav, text=name, style='Nav.TButton',
+                                command=lambda name=name: self.notebook.select(self._last_tab[name]))
+            button.pack(side='left', padx=2)
+            self.nav_buttons[name] = button
+        self._show_navigation(self.annotation_frame)
         self.review = None
         self.mask_labeler = self.mask_review = self.pose_view = None
         self._active_tab, self._changing_tab = str(self.annotation_frame), False
         self.notebook.bind("<<NotebookTabChanged>>", self.tab_changed)
-        header = ttk.Frame(annotation_parent, padding=8)
-        header.pack(fill="x")
-        self.title = ttk.Label(header, style="Point.Title.TLabel", wraplength=1100)
-        self.title.pack(anchor="w")
-        ttk.Label(header, text="Click to add numbered points; right-click removes nearest. IDs start at 0.").pack(anchor="w")
-        toolbar = ttk.Frame(annotation_parent, padding=5)
-        toolbar.pack(fill="x")
-        ttk.Label(toolbar, text="Frame (0-based):").pack(side="left")
-        self.frame_entry = ttk.Entry(toolbar, textvariable=self.frame_var, width=10)
-        self.frame_entry.pack(side="left")
+        timeline = ttk.Frame(annotation_parent, padding=(8, 3))
+        timeline.pack(fill='x')
+        ttk.Label(timeline, text='Frame').pack(side='left', padx=(0, 5))
+        self.frame_entry = ttk.Entry(timeline, textvariable=self.frame_var, width=6)
+        self.frame_entry.pack(side='left')
+        self.frame_entry.bind('<Return>', lambda _: self.action(self.load_frame))
         self.controls.append(self.frame_entry)
-        self._button(toolbar, "Load frame", self.load_frame)
-        self._button(toolbar, "Load saved", self.load_saved)
-        self._button(toolbar, "Undo", self.undo)
-        self._button(toolbar, "Clear", self.clear)
-        body = ttk.Frame(annotation_parent, height=420)
-        body.pack_propagate(False)
-        self.canvas = tk.Canvas(body, background="#202020", highlightthickness=0)
-        self.canvas.pack(side="left", fill="both", expand=True)
-        side = ttk.Frame(body, padding=5)
-        side.pack(side="right", fill="y")
-        self.listbox = tk.Listbox(side, width=26, selectmode="extended")
+        self._button(timeline, 'Go', self.load_frame).configure(width=3)
+        self._button(timeline, '‹ Ref', lambda: self.reference_frame(-1)).configure(width=5)
+        self.timeline = ttk.Scale(timeline, from_=0, to=1, command=self.seek_frame)
+        self.timeline.pack(side='left', fill='x', expand=True, padx=6)
+        self.timeline.bind('<ButtonRelease-1>', self.seek_frame_release)
+        self.controls.append(self.timeline)
+        self._button(timeline, 'Ref ›', lambda: self.reference_frame(1)).configure(width=5)
+        self.reference_status = tk.StringVar()
+        ttk.Label(timeline, textvariable=self.reference_status, style='Muted.TLabel').pack(side='left', padx=4)
+        body = ttk.Panedwindow(annotation_parent, orient='horizontal')
+        self.canvas = tk.Canvas(body, width=480, height=340, background='#19232c', highlightthickness=0)
+        body.add(self.canvas, weight=1)
+        inspector = ScrollableFrame(body, width=250)
+        inspector.canvas.configure(width=265, height=330)
+        body.add(inspector, weight=0)
+        side = ttk.Frame(inspector.body, padding=(10, 6))
+        side.pack(fill='both', expand=True)
+        ttk.Label(side, text='Reference points', style='Section.TLabel').pack(anchor='w', pady=(0, 5))
+        self.listbox = tk.Listbox(side, width=21, height=5, selectmode="extended")
         self.listbox.configure(exportselection=False)
         self.listbox.bind("<<ListboxSelect>>", lambda event: self.sync_patch_controls())
         point_controls = ttk.Frame(side)
-        point_controls.pack(side="bottom", fill="x")
+        self.listbox.pack(fill="both", expand=True)
+        point_controls.pack(fill="x", pady=6)
         self._button(point_controls, "Remove selected", self.remove, side="top")
-        ttk.Label(point_controls, text="Selected radius (px):").pack(anchor="w")
-        self.patch_radius_entry = ttk.Entry(point_controls, textvariable=self.patch_radius_var, width=8)
-        self.patch_radius_entry.pack(anchor="w")
+        radius_row = ttk.Frame(point_controls)
+        radius_row.pack(fill='x', pady=4)
+        ttk.Label(radius_row, text="Radius px").pack(side="left")
+        self.patch_radius_entry = ttk.Entry(radius_row, textvariable=self.patch_radius_var, width=4)
+        self.patch_radius_entry.pack(side="left", padx=4)
         self.patch_radius_entry.bind("<Return>", lambda event: self.action(self.apply_patch_radius))
         self.controls.append(self.patch_radius_entry)
-        self.patch_apply = self._button(point_controls, "Apply radius", self.apply_patch_radius, side="top")
+        self.patch_apply = self._button(radius_row, "Apply", self.apply_patch_radius)
+        self.patch_apply.configure(width=4)
         self.patch_edit = self._button(point_controls, "Edit patch mask", self.edit_patch_mask, side="top")
         self.patch_clear = self._button(point_controls, "Clear patch mask", self.clear_patch_mask, side="top")
         ttk.Label(point_controls, textvariable=self.patch_status, wraplength=185).pack(anchor="w", pady=4)
-        self.listbox.pack(fill="both", expand=True)
         self.controls.append(self.listbox)
         self.canvas.bind("<Configure>", lambda event: self.redraw())
         self.canvas.bind("<Button-1>", self.click)
         self.canvas.bind("<Button-3>", self.remove_nearest)
-        self.setup_viewport(toolbar)
+        self.setup_viewport(timeline, hint=False)
         footer = ttk.Frame(annotation_parent)
         footer.pack(side="bottom", fill="x")
-        tracker_group = CollapsibleFrame(footer, text="Tracker and motion")
+        labels = CollapsibleFrame(side, text="Category & properties", expanded=False)
+        labels.pack(fill='x', padx=5, pady=3)
+        label_bar = ttk.Frame(labels.body, padding=5)
+        label_bar.pack(fill='x')
+        ttk.Label(label_bar, text='Category').pack(anchor='w')
+        self.label_category_selector = ttk.Combobox(label_bar, textvariable=self.label_category_var,
+            values=('unassigned', 'planar', 'physical', 'object_center'), state='readonly', width=16)
+        self.label_category_selector.pack(fill='x')
+        self.controls.append(self.label_category_selector)
+        ttk.Label(label_bar, text='Properties (comma separated)').pack(anchor='w', pady=(6, 0))
+        tags = ttk.Entry(label_bar, textvariable=self.label_properties_var, width=15)
+        tags.pack(fill='x')
+        self.controls.append(tags)
+        ttk.Label(label_bar, text='Preferred tracker').pack(anchor='w', pady=(6, 0))
+        self.label_tracker_selector = ttk.Combobox(label_bar, textvariable=self.label_tracker_var,
+            values=('auto', 'klt-template', 'tapnextpp', 'sam'), state='readonly', width=16)
+        self.label_tracker_selector.pack(fill='x')
+        self.controls.append(self.label_tracker_selector)
+        self._button(label_bar, 'Apply to selected', self.apply_point_labels, side='top')
+        settings = self.render_frame.body
+        ttk.Label(settings, text='Tracking settings', style='Point.Title.TLabel', padding=12).pack(anchor='w')
+        tracker_group = CollapsibleFrame(settings, text="Tracker and motion", expanded=False)
         tracker_group.pack(fill="x", padx=5, pady=3)
         tracker_bar = ttk.Frame(tracker_group.body, padding=5)
         tracker_bar.pack(fill="x")
@@ -235,7 +300,7 @@ class PointLabeler:
         self.motion_apply = self._button(tracker_bar, "Apply", self.select_motion)
         self.settings_button = self._button(tracker_bar, "Settings…", self.open_settings)
         ttk.Label(tracker_group.body, textvariable=self.motion_status, padding=(5, 0), wraplength=1200).pack(fill="x")
-        appearance = CollapsibleFrame(footer, text="Patch mask appearance", expanded=False)
+        appearance = CollapsibleFrame(settings, text="Patch mask appearance", expanded=False)
         appearance.pack(fill="x", padx=5, pady=3)
         view = ttk.Frame(appearance.body, padding=5)
         view.pack(fill="x")
@@ -248,7 +313,7 @@ class PointLabeler:
         opacity = ttk.Scale(view, from_=0, to=1, variable=self.mask_alpha_var, length=200,
                             command=lambda value: self.redraw())
         opacity.pack(side="left");self.controls.append(opacity)
-        run_group = CollapsibleFrame(footer, text="Run options, batch and session settings", expanded=False)
+        run_group = CollapsibleFrame(settings, text="Run options, batch and session settings", expanded=False)
         run_group.pack(fill="x", padx=5, pady=3)
         options = ttk.Frame(run_group.body, padding=5)
         options.pack(fill="x")
@@ -259,20 +324,28 @@ class PointLabeler:
             self.controls.append(box)
         actions = ttk.Frame(footer, padding=5)
         actions.pack(fill="x")
-        self._button(actions, "Save points", self.save)
+        self._button(actions, "Save points", self.save).configure(style="Primary.TButton")
         self.next_button = self._button(actions, "Save & next", self.save_next)
         self._button(actions, "Track saved points", self.track_saved)
         self._button(actions, "Previous", lambda: self.navigate(-1))
         self._button(actions, "Skip / next", lambda: self.navigate(1))
+        more = ttk.Menubutton(actions, text='More')
+        more.pack(side='left', padx=3)
+        menu = tk.Menu(more, tearoff=False)
+        more.configure(menu=menu)
+        for label, command in [('Load saved references', self.load_saved), ('Undo point', self.undo),
+                               ('Clear points', self.clear), ('Tracking settings…', lambda: self.notebook.select(self.render_frame))]:
+            menu.add_command(label=label, command=lambda cmd=command: self.action(cmd))
+        self.controls.append(more)
         self.cancel_button = ttk.Button(actions, text="Cancel processing", command=self.cancel.set, state="disabled")
         self.cancel_button.pack(side="left", padx=3)
         batch = ttk.Frame(run_group.body, padding=5)
         batch.pack(fill="x")
-        for label, mode in (("Track all", "track"), ("Render all", "render"), ("Track + render all", "both")):
+        for label, mode in (("Track batch", "track"), ("Render batch", "render"), ("Track + render batch", "both")):
             self._button(batch, label, lambda chosen=mode: self.start_batch(chosen))
         self._button(batch, "Save settings", self.save_session)
         self._button(batch, "Load settings", self.load_session)
-        ttk.Label(footer, textvariable=self.status, padding=8, wraplength=1250).pack(fill="x")
+        ttk.Label(footer, textvariable=self.status, anchor="w", width=1, style="Muted.TLabel", padding=(8, 1)).pack(fill="x")
         body.pack(fill="both", expand=True)
         self.build_render_tab()
         self.sync_default_radius()
@@ -292,10 +365,10 @@ class PointLabeler:
             group = CollapsibleFrame(parent, text=text, expanded=expanded)
             group.pack(fill="x", padx=12, pady=6)
             return group.body
-        timing = section("Output size and timing")
+        timing = section("Output size and timing", False)
         compression = section("H.264 compression", False)
         trails = section("Point trails", False)
-        pose = section("Pose circles, rotation and labels")
+        pose = section("Pose circles, rotation and labels", False)
         def entry(frame, row, name, label):
             ttk.Label(frame, text=label).grid(row=row, column=0, sticky="w", padx=(0, 20), pady=5)
             variable = tk.StringVar()
@@ -395,6 +468,25 @@ class PointLabeler:
             self.apply_render_settings(load_overlay_settings(path))
             self.render_status.set(f'Loaded overlay settings from {path}.')
 
+    def _show_navigation(self, frame):
+        for group, items in self._workspaces.items():
+            if any(str(tab) == str(frame) for _, tab in items):
+                break
+        self._last_tab[group] = frame
+        for name, button in self.nav_buttons.items():
+            button.configure(style='Active.Nav.TButton' if name == group else 'Nav.TButton')
+        for widget in self.subnav_tabs.winfo_children():
+            widget.destroy()
+        if len(items) == 1:
+            self.subnav.pack_forget()
+            return
+        self.subnav.pack(fill="x", before=self.notebook)
+        for label, tab in items:
+            selected = str(tab) == str(frame)
+            ttk_button = self.ttk.Button(self.subnav_tabs, text=label, style='Active.Sub.TButton' if selected else 'Sub.TButton',
+                                         command=lambda target=tab: self.notebook.select(target))
+            ttk_button.pack(side='left', padx=(0, 4))
+
     def tab_changed(self, event=None):
         if self._changing_tab:
             return
@@ -434,7 +526,12 @@ class PointLabeler:
                 self.messages.showerror("Track review unavailable", str(error), parent=self.root)
                 return
         try:
-            if selected == str(getattr(self, "pose_frame", None)) and self.pose_view is None:
+            if selected == str(getattr(self, 'comparison_frame', None)):
+                if self.comparison is None:
+                    from .comparison_gui import ComparisonView
+                    self.comparison = ComparisonView(self.comparison_frame, self)
+                    self.comparison.pack(fill='both', expand=True)
+            elif selected == str(getattr(self, "pose_frame", None)) and self.pose_view is None:
                 from .pose_gui import PoseRefinementTab
                 self.pose_view = PoseRefinementTab(getattr(self.pose_frame, 'body', self.pose_frame), self)
                 self.pose_view.pack(fill="both", expand=True)
@@ -464,6 +561,8 @@ class PointLabeler:
             self.messages.showerror(title, str(error), parent=self.root)
             return
         self._active_tab = selected
+        if hasattr(self, "_workspaces"):
+            self._show_navigation(selected)
 
     def choose_mask_color(self):
         if self.controller.busy:
@@ -760,12 +859,37 @@ class PointLabeler:
     def selected_points(self):
         return [int(index) for index in self.listbox.curselection() if int(index) < len(self.controller.points)]
 
+    def current_point_label(self):
+        label = dict(category=self.label_category_var.get(),
+            properties=[part.strip() for part in self.label_properties_var.get().split(',') if part.strip()])
+        preference = getattr(self, 'label_tracker_var', None)
+        if preference is not None and preference.get() != 'auto':
+            label['preferred_tracker'] = preference.get()
+        return label
+
+    def apply_point_labels(self):
+        indices = self._editable_patches()
+        self.controller.set_labels(indices, PointLabeler.current_point_label(self))
+        self.redraw()
+
     def selected_point(self):
         selected = self.selected_points()
         return selected[0] if selected else None
 
     def sync_patch_controls(self):
         selected = self.selected_points()
+        labels = getattr(self.controller, 'point_labels', [])
+        if selected and all(index < len(labels) for index in selected):
+            chosen = [labels[index] for index in selected]
+            self.label_category_var.set(chosen[0]['category'] if all(item['category'] == chosen[0]['category'] for item in chosen) else 'unassigned')
+            self.label_properties_var.set(', '.join(chosen[0]['properties']) if all(item['properties'] == chosen[0]['properties'] for item in chosen) else '')
+            if hasattr(self, 'label_tracker_var'):
+                preferences = {item.get('preferred_tracker', 'auto') for item in chosen}
+                self.label_tracker_var.set(next(iter(preferences)) if len(preferences) == 1 else 'auto')
+        if hasattr(self, 'label_category_selector'):
+            state = 'disabled' if self.controller.busy else 'readonly'
+            self.label_category_selector.configure(state=state)
+            self.label_tracker_selector.configure(state=state)
         patches = getattr(self.controller, "patches", [])
         point_only = getattr(self.processor, "backend", "tapnextpp") == "tapnextpp"
         enabled = bool(selected) and not self.controller.busy and all(index < len(patches) for index in selected)
@@ -836,6 +960,7 @@ class PointLabeler:
         except Exception as exc:
             self.status.set(f"Failed: {exc}. Current video retained; saved points are safe.")
             self.messages.showerror("Point annotation failed", str(exc), parent=self.root)
+            return False
 
     def _frame_matches(self):
         if int(self.frame_var.get()) != self.controller.frame:
@@ -849,8 +974,22 @@ class PointLabeler:
         self.sync_motion_controls()
         c = self.controller
         self.frame_var.set(str(c.frame))
+        if hasattr(self, "video_toolbar"):
+            self.video_toolbar.set_current(c.video)
+        if hasattr(self, "timeline"):
+            from video_annotation.common.video import probe_video
+            if getattr(self, "_timeline_video", None) != c.video:
+                self._timeline_metadata = probe_video(c.video)[0]
+                self._timeline_video = c.video
+            metadata = self._timeline_metadata
+            self._updating_timeline = True
+            self.timeline.configure(to=max(0, metadata["number_of_frames"]-1))
+            self.timeline.set(c.frame)
+            self._updating_timeline = False
+            frames = getattr(c, "reference_frames", [c.frame] if c.points else [])
+            self.reference_status.set(f"{len(frames)} ref. frames")
         path = reference_path(c.video, source_root=getattr(c, "source_root", None))
-        self.title.configure(text=f"{c.index + 1}/{len(c.videos)} · {c.video}\nReference: {path}")
+        self.title.configure(text=f"{c.video.name}   ·   {c.index + 1} of {len(c.videos)}")
         self.next_button.configure(text="Save & finish" if c.index == len(c.videos) - 1 else "Save & next")
         self.status.set(c.reference_notice or ("Loaded saved points." if path.exists() else "Click one or more points, then save."))
         self.redraw()
@@ -883,7 +1022,11 @@ class PointLabeler:
             self.canvas.create_oval(x-5, y-5, x+5, y+5, outline="black", width=4)
             self.canvas.create_oval(x-4, y-4, x+4, y+4, outline="yellow", width=2)
             self.canvas.create_text(x+9, y-9, text=str(point_id), fill="yellow", anchor="sw")
-            self.listbox.insert("end", f"{point_id}: ({xy[0]:.2f}, {xy[1]:.2f})")
+            labels = getattr(c, 'point_labels', [])
+            category = labels[identity]['category'] if identity < len(labels) else 'unassigned'
+            preferred = labels[identity].get('preferred_tracker') if identity < len(labels) else None
+            label = f'{category}; {preferred}' if preferred else category
+            self.listbox.insert("end", f"{point_id}  ·  {label}  ({xy[0]:.0f}, {xy[1]:.0f})")
         for index in selected:
             self.listbox.selection_set(index)
         if hasattr(self, "patch_radius_var"):
@@ -895,16 +1038,17 @@ class PointLabeler:
         if hasattr(self,'canvas'):self.canvas.focus_set()
         point = self.transform.to_source(event.x, event.y)
         if point is not None:
-            self.controller.add(point)
+            self.controller.add(point, label=PointLabeler.current_point_label(self))
             self.redraw()
 
-    def setup_viewport(self, toolbar):
+    def setup_viewport(self, toolbar, *, hint=True):
         from .viewport import AnnotationViewport
         self.viewport = AnnotationViewport()
         self.pan_start = None
         for text,command in (('−',lambda:self.zoom_view(1/1.4)),('+',lambda:self.zoom_view(1.4)),('Fit',self.fit_view)):
             self.ttk.Button(toolbar,text=text,command=command,width=4).pack(side='left',padx=2)
-        self.ttk.Label(toolbar,text='Wheel: zoom · middle/Shift-drag: pan').pack(side='left',padx=6)
+        if hint:
+            self.ttk.Label(toolbar,text='Wheel to zoom · Shift-drag to pan', style="Muted.TLabel").pack(side='left',padx=6)
         self.canvas.bind('<MouseWheel>',lambda e:self.zoom_view(1.4 if e.delta>0 else 1/1.4,e))
         self.canvas.bind('<Button-4>',lambda e:self.zoom_view(1.4,e))
         self.canvas.bind('<Button-5>',lambda e:self.zoom_view(1/1.4,e))
@@ -976,16 +1120,84 @@ class PointLabeler:
 
     def undo(self):
         self.controller.undo()
-        self.redraw()
+        self.show()
 
     def clear(self):
         self.controller.edit([])
         self.redraw()
 
     def load_frame(self):
-        if self._discard():
-            self.controller.load_frame(int(self.frame_var.get()))
-            self.show()
+        self.controller.load_frame(int(self.frame_var.get()))
+        self.show()
+
+    def seek_frame(self, value):
+        if self._updating_timeline or self.controller.busy:
+            return
+        self.frame_var.set(str(int(round(float(value)))))
+        if self._timeline_after is not None:
+            self.root.after_cancel(self._timeline_after)
+        self._timeline_after = self.root.after(60, self._seek_timeline)
+
+    def _seek_timeline(self):
+        self._timeline_after = None
+        self.action(self.load_frame)
+
+    def seek_frame_release(self, event=None):
+        if self._timeline_after is not None:
+            self.root.after_cancel(self._timeline_after)
+            self._timeline_after = None
+        if not self.controller.busy:
+            self._seek_timeline()
+
+    def reference_frame(self, direction):
+        frames = getattr(self.controller, "reference_frames", [])
+        choices = [frame for frame in frames if (frame-self.controller.frame)*direction > 0]
+        if choices:
+            self.frame_var.set(str(min(choices) if direction>0 else max(choices)))
+            self.load_frame()
+
+    def processing_videos(self):
+        toolbar = getattr(self, "video_toolbar", None)
+        return toolbar.processing_videos() if toolbar is not None else tuple(self.controller.videos)
+
+    def select_video(self, video):
+        from pathlib import Path
+        from numbers import Integral
+        index = int(video) if isinstance(video, Integral) else next(
+            (i for i, item in enumerate(self.controller.videos) if Path(item).resolve() == Path(video).resolve()), -1)
+        if not 0 <= index < len(self.controller.videos):
+            raise ValueError("Select a video from the current library")
+        if self.controller.busy:
+            raise ValueError("Wait for processing to finish before switching videos")
+        if index == self.controller.index:
+            return True
+        for view in (getattr(self, "review", None), getattr(self, "pose_view", None),
+                     getattr(self, "mask_review", None)):
+            if view is not None and not view.can_leave():
+                return False
+        sam = getattr(self, "mask_labeler", None)
+        if sam is not None and (sam.controller.busy or not sam._discard()):
+            return False
+        if not self._discard():
+            return False
+        if getattr(self, "_timeline_after", None) is not None:
+            self.root.after_cancel(self._timeline_after)
+            self._timeline_after = None
+        self.controller.load(index)
+        self.show()
+        if sam is not None:
+            sam.controller.load(index)
+            sam.show()
+        for key in ('review', 'pose_view', 'mask_review'):
+            view = getattr(self, key, None)
+            if view is not None:
+                view.close()
+                view.destroy()
+                setattr(self, key, None)
+        if self.notebook.select() in (str(self.review_frame), str(self.pose_frame), str(self.mask_review_frame)):
+            self._active_tab = ''
+            self.tab_changed()
+        return True
 
     def load_saved(self):
         if self._discard():
@@ -994,13 +1206,15 @@ class PointLabeler:
 
     def save(self):
         self._frame_matches()
-        self.controller.save()
-        self.status.set(f"Saved {len(self.controller.points)} points: {reference_path(self.controller.video, source_root=getattr(self.controller, 'source_root', None))}")
+        reference = self.controller.save()
+        self.status.set(f"Saved {len(reference['points_xy'])} points across {len(set(reference.get('point_frames', [reference['frame']])))} reference frame(s): {reference_path(self.controller.video, source_root=getattr(self.controller, 'source_root', None))}")
 
     def navigate(self, step):
+        index = self.controller.index + step
+        if hasattr(self, 'video_toolbar') and 0 <= index < len(self.controller.videos):
+            return self.select_video(self.controller.videos[index])
         if not self._discard():
             return
-        index = self.controller.index + step
         if index == len(self.controller.videos):
             self.controller.finished = True
             self.status.set("Queue complete. Saved references/results remain on disk.")
@@ -1051,7 +1265,7 @@ class PointLabeler:
         if self.controller.dirty:
             raise ValueError("save the current point edits before processing the saved video queue")
         self.select_motion(announce=False)
-        videos = tuple(self.controller.videos)
+        videos = self.processing_videos()
         overlay_fps, max_width = self.overlay_fps, self.max_width
         render_options = deepcopy(getattr(self, "render_options", None))
         review = getattr(self, "review", None)
@@ -1123,6 +1337,11 @@ class PointLabeler:
         """Extension hook for applying optional results on the Tk main thread."""
 
     def close(self):
+        comparison = getattr(self, 'comparison', None)
+        if comparison is not None and comparison.busy:
+            comparison.cancel_render()
+            self.root.after(150, self.close)
+            return
         pose = getattr(self, "pose_view", None)
         if pose is not None and pose.busy:
             pose.cancel_processing()
@@ -1172,6 +1391,11 @@ class PointLabeler:
         self._destroy_window()
 
     def _destroy_window(self):
+        if getattr(self, '_timeline_after', None) is not None:
+            self.root.after_cancel(self._timeline_after)
+            self._timeline_after = None
+        from ..common.frame_reader import close_frame_readers
+        close_frame_readers()
         try:
             pose = getattr(self, "pose_view", None)
             if pose is not None:

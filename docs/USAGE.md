@@ -1,9 +1,28 @@
 # Annotation and correction
 
+## Compare saved tracks
+
+Open **Batch render**, select one or more videos, then select the versions to compare and click **Render selected**. **Has physical corrections** narrows the library to reviewed videos. **Select queued** reuses the video library queue. Select **Original predictions** alone to render model output for any selected videos.
+
+Each MP4 includes the available planar patches, physical points and object boxes. An accepted physical correction replaces that point's saved prediction for the selected version. The comparison page lists category counts for each version and has a **Play together** control. Review drafts and retimed corrections without a matching original pass are excluded.
+
+From the workspace root:
+
+```bash
+# List saved comparison versions, then render every video with a verified physical correction.
+video-annotate compare --list
+video-annotate compare
+
+# Render just the original for selected videos. Repeat --version to compare named saves.
+video-annotate compare --video data/videos/rgb/my_collection/a.mp4 \
+  --video data/videos/rgb/my_collection/b.mp4 --version original
+```
+
+Comparison overlays default to source resolution, 120 FPS and H.264 CRF 18 with the ultrafast preset and fast decoding. FFmpeg needs the libass filter and the libx264 encoder for these exports. Open `outputs/videos/point_tracks/comparisons/index.html` for playback. Rerunning reuses matching finished encodes.
+
 Launch `video-annotate annotate --source-dir <workspace>/data/videos/rgb/<collection>`.
 The folder is searched recursively. Use `--workspace <workspace>` when launching
-outside its root. The GUI contains separate **Annotate points**, **Review tracks**,
-**Refine pose**, **SAM objects**, **Review masks** and **Render settings** tabs.
+outside its root. Use **Annotate** for point and object references, **Review** for corrections and pose refinement, and **Settings** for tracker and overlay options.
 
 ## Points and patches
 

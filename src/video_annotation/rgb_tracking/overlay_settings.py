@@ -9,7 +9,7 @@ from .render_options import normalize_render_options
 def parse_render_settings(values):
     """Parse GUI fields separately from tracking limits, preserving booleans."""
     defaults = normalize_render_options()
-    fps = values.get('overlay_fps')
+    fps = values.get('overlay_fps', 120)
     if isinstance(fps, bool):
         raise ValueError('Overlay FPS must be positive, or blank for source FPS')
     fps = float(fps) if fps is not None and str(fps).strip() else None
@@ -22,11 +22,11 @@ def parse_render_settings(values):
     if width < 1:
         raise ValueError('Maximum width must be positive')
     options = {name:values.get(name, default) for name, default in defaults.items()}
-    for name in ('crf', 'trail_length', 'pose_line_width'):
+    for name in ('crf', 'trail_length', 'pose_line_width', 'physical_point_radius', 'object_line_width'):
         options[name] = int(options[name])
     maximum = options['max_frames']
     options['max_frames'] = int(maximum) if maximum is not None and str(maximum).strip() else None
-    for name in ('pose_alpha', 'pose_font_scale'):
+    for name in ('pose_alpha', 'pose_font_scale', 'physical_point_alpha', 'object_alpha'):
         options[name] = float(options[name])
     return fps, width, normalize_render_options(options)
 
@@ -38,7 +38,7 @@ def normalize_overlay_settings(value):
             or type(value.get('schema_version')) is not int or value['schema_version'] != 1):
         raise ValueError('Expected rgb_overlay_settings schema_version 1')
     options = normalize_render_options(value.get('render_options'))
-    fps, width, options = parse_render_settings(dict(options, overlay_fps=value.get('overlay_fps'),
+    fps, width, options = parse_render_settings(dict(options, overlay_fps=value.get('overlay_fps', 120),
                                                     max_width=value.get('max_width', 1280)))
     return dict(kind='rgb_overlay_settings', schema_version=1,
                 overlay_fps=fps, max_width=width, render_options=options)

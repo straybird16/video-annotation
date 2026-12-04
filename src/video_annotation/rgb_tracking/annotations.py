@@ -10,11 +10,18 @@ import subprocess
 
 import numpy as np
 
-from video_annotation.common.annotations import EXTENSIONS, video_id
+from video_annotation.common.annotations import EXTENSIONS
+from video_annotation.common.source_paths import video_key
 from video_annotation.common.video import probe_video
 from .tapnextpp import ROOT, contained_path, query_tensor_array, video_frames
 from .video_geometry import DISPLAY_COORDINATE_SPACE, display_rotation, rotate_points_xy
-from .reference_store import collection_root, ensure_reference_owner, reference_location
+from .reference_store import (collection_root, ensure_reference_owner, reference_location,
+                              existing_references, select_reference)
+from .point_categories import normalize_point_labels
+
+
+REFERENCE_COLUMNS = ['frame', 'point_id', 'x', 'y', 'radius', 'mask']
+BBOX_COLUMNS = ['bbox_x', 'bbox_y', 'bbox_w', 'bbox_h']
 
 
 class AmbiguousReferenceOrientation(ValueError):
@@ -48,30 +55,27 @@ def discover_videos(folder, recursive=True, skipped=None):
 
 
 def sequence_id(video):
-    """Stable across launch folders and optional video.json creation."""
-    video = contained_path(video, "data")
-    rgb = ROOT / "data/videos/rgb"
-    relative = video.relative_to(rgb) if video.is_relative_to(rgb) else video.relative_to(ROOT / "data")
-    parts = relative.parts
-    if len(parts) > 1 and relative.parent.name == relative.stem:
-        relative = Path(*parts[:-2]) / relative.name
-    return video_id(relative)
+    """An exact, unambiguous source key, also usable as a nested history path."""
+    return video_key(video).as_posix()
 
 
 def source_key(video):
-    """Mirror RGB folders; repeated parent/video stems appear only once."""
-    video = contained_path(video, "data")
-    rgb = ROOT/"data/videos/rgb"
-    relative = video.relative_to(rgb if video.is_relative_to(rgb) else ROOT/"data")
-    return relative.parent if relative.parent.name == relative.stem else relative.with_suffix("")
+    """Preserve the full source hierarchy and filename extension."""
+    return video_key(video)
 
 
 def reference_path(video, source_root=None):
-    """Prefer canonical references, retaining source-side JSON as a read fallback."""
-    video = contained_path(video, "data")
-    path = reference_location(video, 'points', source_root=source_root)
-    legacy = video.with_name(video.name + ".points.json")
-    return path if path.is_file() or not legacy.is_file() else legacy
+    """Prefer source-owned canonical files, reading unambiguous legacy labels."""
+    video = contained_path(video, 'data')
+    canonical = reference_location(video, 'points', source_root=source_root)
+    if canonical.is_file() or canonical.with_suffix('.json').is_file():
+        return canonical
+    candidates = existing_references(video, 'points')
+    legacy = video.with_name(video.name + '.points.json')
+    if legacy.is_file():
+        candidates.append(legacy)
+    selected = select_reference(candidates, 'points')
+    return selected or canonical
 
 
 def read_reference_file(path):
@@ -86,18 +90,27 @@ def read_reference_file(path):
     if path.suffix.lower() == '.csv':
         with path.open(newline='') as stream:
             reader = csv.DictReader(stream)
-            if reader.fieldnames != ['frame', 'point_id', 'x', 'y', 'radius', 'mask']:
-                raise ValueError('Point reference CSV columns must be frame,point_id,x,y,radius,mask')
+            if reader.fieldnames not in (REFERENCE_COLUMNS, REFERENCE_COLUMNS + BBOX_COLUMNS):
+                raise ValueError('Point reference CSV needs frame,point_id,x,y,radius,mask '
+                                 'and optional bbox_x,bbox_y,bbox_w,bbox_h')
             rows = list(reader)
         if not rows:
             raise ValueError('Point reference CSV must contain at least one point')
-        frames = {int(row['frame']) for row in rows}
-        if len(frames) != 1:
-            raise ValueError('All reference points must use the same source frame')
-        value.update(frame=frames.pop(), point_ids=[int(row['point_id']) for row in rows],
+        frames = [int(row['frame']) for row in rows]
+        value.update(frame=min(frames), point_frames=frames, point_ids=[int(row['point_id']) for row in rows],
                      points_xy=[[float(row['x']), float(row['y'])] for row in rows],
                      patches=[{'radius': int(row['radius']), **({'mask': row['mask']} if row['mask'] else {})}
                               for row in rows])
+        for row, patch in zip(rows, value['patches']):
+            box = [row.get(key, '') for key in BBOX_COLUMNS]
+            if any(box):
+                if not all(box):
+                    raise ValueError('A reference box needs all four bbox values')
+                box = np.asarray(box, float)
+                if not np.isfinite(box).all() or (box[:2] < 0).any() or (box[2:] <= 0).any():
+                    raise ValueError('Reference boxes must be finite positive in-frame XYWH')
+                patch['bbox_xywh'] = box.tolist()
+    value['point_labels'] = normalize_point_labels(value.get('point_labels'), len(value.get('points_xy', [])))
     value['_reference_path'] = str(path)
     return value
 
@@ -136,16 +149,23 @@ def validate_reference(value, video, width, height, *, source=None, path=None, s
     if dimensions != (None, None) and dimensions != (width, height):
         raise ValueError("video dimensions changed since the point reference was saved")
     query_tensor_array(points, width, height)
+    frames = value.get('point_frames', [frame] * len(points))
+    if (not isinstance(frames, list) or len(frames) != len(points) or
+            any(isinstance(f, bool) or not isinstance(f, (int, np.integer)) or f < 0 or
+                f >= source.get('number_of_frames', float('inf')) for f in frames)):
+        raise ValueError('Reference point frames must be source frame indices, one per point')
+    frame = min(frames)
     identities = value.get('point_ids', list(range(len(points))))
     if (not isinstance(identities, list) or len(identities) != len(points) or
             any(isinstance(i, bool) or not isinstance(i, (int, np.integer)) or i < 0 for i in identities) or
             len(set(identities)) != len(identities)):
         raise ValueError('Reference point IDs must be unique nonnegative integers, one per point')
     result = {"source": os.path.relpath(video, path.parent),
-            "frame": frame, "points_xy": np.asarray(points, dtype=float).tolist(),
+            "frame": frame, "point_frames": [int(f) for f in frames], "points_xy": np.asarray(points, dtype=float).tolist(),
             "point_ids": [int(i) for i in identities],
             "width": width, "height": height, "coordinate_space": DISPLAY_COORDINATE_SPACE,
             "display_rotation_degrees": rotation, '_reference_path': str(path)}
+    result['point_labels'] = normalize_point_labels(value.get('point_labels'), len(points))
     if value.get('source_root'):
         result['source_root'] = value['source_root']
     if "patches" in value:
@@ -162,11 +182,14 @@ def read_reference(video, width, height, *, source=None, source_root=None):
 
 
 def save_reference(video, frame, points, width, height, patches=None, *, source_root=None, point_ids=None,
-                   mask_base=None):
+                   mask_base=None, point_frames=None, point_labels=None):
     path = reference_location(video, 'points', source_root=source_root)
+    reference_path(video, source_root)  # Reject unresolved conflicting legacy histories before writing.
     ensure_reference_owner(path, video)
     source = probe_video(video)[0]
     value = validate_reference({"frame": frame, "points_xy": points,
+                               **({"point_frames": point_frames} if point_frames is not None else {}),
+                               'point_labels': point_labels,
                                "coordinate_space": DISPLAY_COORDINATE_SPACE,
                                "display_rotation_degrees": display_rotation(source),
                                **({'point_ids': point_ids} if point_ids is not None else {})},
@@ -183,11 +206,13 @@ def save_reference(video, frame, points, width, height, patches=None, *, source_
     temporary_json = metadata.with_name(metadata.name + '.partial')
     buffer = io.StringIO(newline='')
     writer = csv.writer(buffer)
-    writer.writerow(['frame', 'point_id', 'x', 'y', 'radius', 'mask'])
-    for identity, point, patch in zip(value['point_ids'], value['points_xy'], value['patches']):
-        writer.writerow([frame, identity, *point, patch['radius'], patch.get('mask', '')])
+    with_boxes = any('bbox_xywh' in patch for patch in value['patches'])
+    writer.writerow(REFERENCE_COLUMNS + (BBOX_COLUMNS if with_boxes else []))
+    for start, identity, point, patch in zip(value['point_frames'], value['point_ids'], value['points_xy'], value['patches']):
+        writer.writerow([start, identity, *point, patch['radius'], patch.get('mask', ''),
+                         *(patch.get('bbox_xywh', ['', '', '', '']) if with_boxes else [])])
     stored = {key: val for key, val in value.items() if not key.startswith('_') and
-              key not in ('frame', 'point_ids', 'points_xy', 'patches')}
+              key not in ('frame', 'point_frames', 'point_ids', 'points_xy', 'patches')}
     stored.update(schema_version=1, kind='rgb_point_reference')
     previous_metadata = metadata.read_bytes() if metadata.is_file() else None
     replaced_metadata = False
@@ -256,12 +281,14 @@ class PointController:
         self.index = 0
         self.busy = self.dirty = self.finished = False
         self.default_radius = default_radius
-        self.points, self.patches, self.point_ids, self.undo_stack = [], [], [], []
+        self.points, self.patches, self.point_ids, self.point_labels, self.undo_stack = [], [], [], [], []
+        self._frame_points = {}
         self.load(0)
 
     @staticmethod
     def _read_frame(video, frame):
-        return next(video_frames(video, frame, 1), None)
+        from video_annotation.common.frame_reader import read_video_frame
+        return read_video_frame(video, frame)
 
     @property
     def video(self):
@@ -296,55 +323,105 @@ class PointController:
         except AmbiguousReferenceOrientation as exc:
             reference, notice = None, str(exc)
         self.index, self.frame, self.image = index, frame, image
-        self.points = reference["points_xy"] if reference else []
-        self.point_ids = list(range(len(self.points)))
-        if reference and reference['point_ids'] != self.point_ids:
-            notice += ' Point IDs compacted to 0..N-1 in this draft; Save to confirm, or use reindex for linked saved tracks.'
-        self._next_point_id = len(self.points)
+        self._frame_points = {}
+        self._preserve_point_ids = False
         if reference:
             from .regions import load_patch_regions
             radii, masks = load_patch_regions(reference, video, self.default_radius)
-            self.patches = [{"radius": r, "mask": mask} for r, mask in zip(radii, masks)]
-        else:
-            self.patches = []
+            identities = reference['point_ids']
+            # Saved gaps can identify discarded proposals or linked tracks.
+            # Loading/editing them must not silently relabel surviving targets.
+            self._preserve_point_ids = sorted(identities) != list(range(len(identities)))
+            for start, identity, point, radius, mask, label, patch in zip(reference['point_frames'], identities,
+                    reference['points_xy'], radii, masks, reference['point_labels'],
+                    reference.get('patches',[{} for _ in reference['points_xy']])):
+                group = self._frame_points.setdefault(start, [[], [], [], []])
+                group[0].append(point)
+                group[1].append({'radius': radius, 'mask': mask,
+                    **({'bbox_xywh':patch['bbox_xywh']} if patch.get('bbox_xywh') is not None else {})})
+                group[2].append(identity)
+                group[3].append(label)
+        self.points, self.patches, self.point_ids, self.point_labels = self._frame_points.setdefault(frame, [[], [], [], []])
+        self._next_point_id = max((identity for group in self._frame_points.values()
+                                   for identity in group[2]), default=-1) + 1
         self.undo_stack, self.dirty, self.finished = [], False, False
         self.reference_notice = notice
         self.dirty = bool(reference and notice)
 
+    def _store_frame(self):
+        self._frame_points[self.frame] = [self.points, self.patches, self.point_ids, self.point_labels]
+
+    @property
+    def reference_frames(self):
+        self._store_frame()
+        return sorted(frame for frame, group in self._frame_points.items() if group[0])
+
+    def all_reference(self):
+        """Return all per-point queries; changing the displayed frame never discards them."""
+        self._store_frame()
+        rows = sorted((identity, start, point, patch, label)
+                      for start, group in self._frame_points.items()
+                      for identity, point, patch, label in zip(group[2], group[0], group[1], group[3]))
+        if not rows:
+            raise ValueError('Annotate at least one point before saving or tracking')
+        h, w = self.image.shape[:2]
+        return {'frame': min(row[1] for row in rows), 'point_frames': [row[1] for row in rows],
+                'point_ids': [row[0] for row in rows], 'points_xy': [row[2] for row in rows],
+                'patches': [row[3] for row in rows], 'width': w, 'height': h,
+                'point_labels': [deepcopy(row[4]) for row in rows],
+                'coordinate_space': DISPLAY_COORDINATE_SPACE,
+                'display_rotation_degrees': display_rotation(probe_video(self.video)[0]),
+                '_reference_path': str(self.reference_file)}
+
     def load_frame(self, frame):
         self._idle()
-        if not isinstance(frame, int) or frame < 0:
+        if not isinstance(frame, int) or isinstance(frame, bool) or frame < 0:
             raise ValueError("frame must be a nonnegative integer")
         image = self.reader(self.video, frame)
         if image is None:
             raise ValueError(f"cannot decode frame {frame}")
-        self.frame, self.image, self.points, self.undo_stack, self.dirty = frame, image, [], [], True
+        self._store_frame()
+        self.frame, self.image = frame, image
+        self.points, self.patches, self.point_ids, self.point_labels = self._frame_points.setdefault(frame, [[], [], [], []])
         self.reference_notice = ""
-        self.patches = []
-        self.point_ids = []
-        self._next_point_id = 0
 
     def _remember(self):
-        self.undo_stack.append((deepcopy(self.points), deepcopy(self.patches), list(self.point_ids)))
+        self._store_frame()
+        self.undo_stack.append((self.frame, deepcopy(self._frame_points)))
 
     def edit(self, points):
         self._idle()
         previous = self.patches
+        previous_ids = self.point_ids
+        previous_labels = self.point_labels
         self._remember()
         self.patches = [deepcopy(previous[index]) if index < len(self.points) and list(point) == self.points[index]
                         else {"radius": self.default_radius, "mask": None} for index, point in enumerate(points)]
+        self.point_ids = previous_ids[:len(points)]
+        self.point_ids += list(range(self._next_point_id, self._next_point_id + len(points) - len(self.point_ids)))
+        self.point_labels = deepcopy(previous_labels[:len(points)])
+        self.point_labels += normalize_point_labels(None, len(points) - len(self.point_labels))
         self.points = [list(p) for p in points]
         self._compact_ids()
         self.dirty = True
 
     def _compact_ids(self):
-        self.point_ids = list(range(len(self.points)))
-        self._next_point_id = len(self.points)
+        self._store_frame()
+        identities = sorted(identity for group in self._frame_points.values() for identity in group[2])
+        if self._preserve_point_ids:
+            self._next_point_id = max(identities, default=-1) + 1
+            return
+        compact = {identity: index for index, identity in enumerate(identities)}
+        for group in self._frame_points.values():
+            group[2][:] = [compact[identity] for identity in group[2]]
+        self._next_point_id = len(identities)
 
-    def add(self, point):
+    def add(self, point, *, label=None):
         h, w = self.image.shape[:2]
         query_tensor_array([point], w, h)
+        checked = normalize_point_labels([label] if label is not None else None, 1)[0]
         self.edit([*self.points, point])
+        self.point_labels[-1] = checked
 
     def remove(self, index):
         self.remove_many([index])
@@ -364,13 +441,21 @@ class PointController:
             self.points.pop(index)
             self.patches.pop(index)
             self.point_ids.pop(index)
+            self.point_labels.pop(index)
         self._compact_ids()
         self.dirty = True
 
     def undo(self):
         self._idle()
         if self.undo_stack:
-            self.points, self.patches, self.point_ids = self.undo_stack.pop()
+            frame, groups = self.undo_stack.pop()
+            if frame != self.frame:
+                image = self.reader(self.video, frame)
+                if image is None:
+                    raise ValueError(f'cannot decode frame {frame}')
+                self.frame, self.image = frame, image
+            self._frame_points = groups
+            self.points, self.patches, self.point_ids, self.point_labels = groups.setdefault(frame, [[], [], [], []])
             self._compact_ids()
             self.dirty = True
 
@@ -395,6 +480,16 @@ class PointController:
         checked['mask'] = masks[0]
         self._remember()
         self.points[index], self.patches[index] = list(map(float, point_xy)), checked
+        self.dirty = True
+
+    def set_labels(self, indices, label):
+        """Assign a category/properties label to selected points as one undoable edit."""
+        self._idle()
+        indices = self._indices(indices)
+        checked = normalize_point_labels([label], 1)[0]
+        self._remember()
+        for index in indices:
+            self.point_labels[index] = deepcopy(checked)
         self.dirty = True
 
     def set_patches(self, indices, *, radius=..., mask=...):
@@ -425,9 +520,11 @@ class PointController:
 
     def save(self):
         self._idle()
-        h, w = self.image.shape[:2]
-        value = save_reference(self.video, self.frame, self.points, w, h, patches=self.patches,
-                               source_root=self.source_root, point_ids=self.point_ids)
+        draft = self.all_reference()
+        value = save_reference(self.video, draft['frame'], draft['points_xy'], draft['width'], draft['height'],
+                               patches=draft['patches'], source_root=self.source_root,
+                               point_ids=draft['point_ids'], point_frames=draft['point_frames'],
+                               point_labels=draft['point_labels'])
         self.dirty = False
         self.reference_notice = ""
         return value
