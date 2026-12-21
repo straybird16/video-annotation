@@ -17,6 +17,7 @@ import numpy as np
 
 from video_annotation.common.validation import require_no_output_references
 from video_annotation.common.saved_masks import export_saved_tracks
+from video_annotation.common.source_paths import video_key
 from video_annotation.rgb_tracking.annotations import sequence_id
 from video_annotation.rgb_tracking.tapnextpp import ROOT, contained_path, video_frames, write_json
 from video_annotation.rgb_tracking.video_geometry import DISPLAY_COORDINATE_SPACE, display_rotation
@@ -29,15 +30,16 @@ from .backends import Backend, NAMES
 def options_for(backend, options=None):
     options = dict(options or {})
     defaults = {"initialization": "infer", "device": "cuda", "checkpoint": None, "model_config": None,
-                "jpeg_quality": 95, "state_device": None, "objects_per_pass": None,
-                "ram_reserve_gb": 2., "vram_reserve_gb": 1., "cleanup_area": 8}
+                "jpeg_quality": 95, "state_device": None, "objects_per_pass": 1 if backend == "sam31" else None,
+                "temporal_window_frames": 1024 if backend == "sam31" else 0, "handoff_min_iou": .5,
+                "ram_reserve_gb": 4., "vram_reserve_gb": 2., "cleanup_area": 8}
     unknown = set(options)-set(defaults)-{"precision"}
     if unknown:
         raise ValueError(f"Unknown mask tracker options: {', '.join(sorted(unknown))}")
     result = {**defaults, **options}
     result["precision"] = options.get("precision") or ("float32" if result["device"] == "cpu" else "bfloat16")
     if result["state_device"] is None:
-        result["state_device"] = "cpu" if backend == "sam31" or result["device"] == "cpu" else "cuda"
+        result["state_device"] = "cpu" if result["device"] == "cpu" else "cuda"
     from .cleanup import clean_mask
     clean_mask(np.zeros((1, 1), bool), result["cleanup_area"])
     limit = result["objects_per_pass"]
@@ -55,15 +57,12 @@ def options_for(backend, options=None):
     if result["checkpoint"] is not None:
         result["checkpoint"] = str(Path(result["checkpoint"]).resolve())
     # Constructor validates runtime support without importing Torch or loading weights.
-    Backend(backend, **{k: result[k] for k in ("checkpoint", "device", "precision", "model_config", "state_device", "ram_reserve_gb", "vram_reserve_gb")})
+    Backend(backend, **{k: result[k] for k in ("checkpoint", "device", "precision", "model_config", "state_device", "ram_reserve_gb", "vram_reserve_gb", "temporal_window_frames", "handoff_min_iou")})
     return result
 
 
 def artifact_paths(video, backend, roi_id="1"):
-    video = contained_path(video, "data")
-    rgb = ROOT/"data/videos/rgb"
-    relative = video.relative_to(rgb if video.is_relative_to(rgb) else ROOT/"data")
-    identity = relative.parent if relative.parent.name == relative.stem else relative.with_suffix("")
+    identity = video_key(video)
     roi_id = safe_roi(roi_id)
     if backend not in NAMES:
         raise ValueError("Choose sam21 or sam31")
@@ -75,6 +74,15 @@ def artifact_paths(video, backend, roi_id="1"):
 def joint_roi_id(roi_ids):
     selected = sorted(set(map(str, roi_ids)))
     return "joint_"+hashlib.sha256(json.dumps(selected).encode()).hexdigest()[:10]
+
+
+def prediction_files(video, backend, identities, joint):
+    """Mirror the native SAM writer, including joint multi-object sessions."""
+    if backend == "sam31" and joint and len(identities) > 1:
+        identities = [joint_roi_id(identities)]
+    for identity in identities:
+        folder = artifact_paths(video, backend, identity)["tracks"]
+        yield folder / "metadata.json"
 
 
 def native_prompt(reference, backend, initialization):
@@ -208,7 +216,7 @@ class Processor:
 
     def _tracker(self):
         if self.tracker is None:
-            self.tracker = self.factory(self.backend, **{key: self.options[key] for key in ("checkpoint", "device", "precision", "model_config", "state_device", "ram_reserve_gb", "vram_reserve_gb")})
+            self.tracker = self.factory(self.backend, **{key: self.options[key] for key in ("checkpoint", "device", "precision", "model_config", "state_device", "ram_reserve_gb", "vram_reserve_gb", "temporal_window_frames", "handoff_min_iou")})
         return self.tracker
 
     def _identity(self):
@@ -222,7 +230,7 @@ class Processor:
             digest.update((Path(__file__).parents[1]/name).read_bytes())
         try:
             backend = Backend(self.backend, checkpoint=checkpoint, **{key: self.options[key] for key in
-                ("device", "precision", "model_config", "state_device", "ram_reserve_gb", "vram_reserve_gb")})
+                ("device", "precision", "model_config", "state_device", "ram_reserve_gb", "vram_reserve_gb", "temporal_window_frames", "handoff_min_iou")})
             source_identity = backend._source_identity()
         except ModuleNotFoundError:
             # Prediction reuse/rendering does not require an installed SAM
@@ -240,7 +248,8 @@ class Processor:
         stat = video.stat()
         return hashlib.sha256(json.dumps({"reference": ref, "source": str(video), "stat": [stat.st_size, stat.st_mtime_ns],
             "backend": self.backend, "options": {k: v for k, v in self.options.items() if k != "cleanup_area"}, "direction": self.direction, "maximum": self.max_frames,
-            "implementation": self._identity() if implementation is None else implementation}, sort_keys=True).encode()).hexdigest()
+            "implementation": self._identity() if implementation is None else implementation,
+            "reference_start_policy": "forward-from-each-object-v2"}, sort_keys=True).encode()).hexdigest()
 
     def _preview(self, video, reference, progress, cancel):
         check_cancel(cancel)
@@ -274,7 +283,13 @@ class Processor:
             reference = validate_reference(reference, video)
             return self._preview(video, reference, progress, cancel)
         except CancelledError as exc:
+            if self.tracker is not None:
+                self.tracker.close()
             raise Cancelled(str(exc)) from exc
+        except BaseException:
+            if self.tracker is not None:
+                self.tracker.close()
+            raise
         finally:
             self._busy = False
 
@@ -287,7 +302,13 @@ class Processor:
             return self._process(video, reference, roi_id, overlay, force, overlay_fps, max_width, progress, cancel,
                                  skip_existing=skip_existing, force_overlay=force_overlay)
         except CancelledError as exc:
+            if self.tracker is not None:
+                self.tracker.close()
             raise Cancelled(str(exc)) from exc
+        except BaseException:
+            if self.tracker is not None:
+                self.tracker.close()
+            raise
         finally:
             self._busy = False
 
@@ -311,7 +332,13 @@ class Processor:
             return self._process(video, reference, group, overlay, force, overlay_fps, max_width,
                                  progress, cancel, references=references, skip_existing=skip_existing, force_overlay=force_overlay)
         except CancelledError as exc:
+            if self.tracker is not None:
+                self.tracker.close()
             raise Cancelled(str(exc)) from exc
+        except BaseException:
+            if self.tracker is not None:
+                self.tracker.close()
+            raise
         finally:
             self._busy = False
 
@@ -450,7 +477,13 @@ class Processor:
                     object_references[str(object_id)] = {"roi_id": roi_key, "frame": ref["frame"],
                                                         "reference": f"references/{roi_key}/reference.json"}
             tracker = self._tracker()
-            batches = object_batches(prompt, last-first, self.options["objects_per_pass"])
+            if (self.backend == "sam31" and self.options["temporal_window_frames"]
+                    and last-first > self.options["temporal_window_frames"]
+                    and isinstance(prompt, list) and len(prompt) > 1
+                    and self.options["objects_per_pass"] not in (None, 1)):
+                raise ValueError("Bounded SAM3.1 temporal sessions require --objects-per-pass 1")
+            limit = 1 if self.backend == "sam31" and self.options["temporal_window_frames"] else self.options["objects_per_pass"]
+            batches = object_batches(prompt, last-first, limit)
             if progress:
                 progress("Recording model provenance…")
             provenance = tracker.provenance()
@@ -459,7 +492,10 @@ class Processor:
             stage = destination.parent / (".track-"+uuid4().hex)
             stage.mkdir()
             objects = set(preview.masks) if self.backend == "sam21" else set(map(int, object_references))
+            if self.backend == "sam31" and isinstance(prompt, dict) and "points_xy" in prompt:
+                objects.add(prompt["object_id"])
             frames = set()
+            temporal_sessions = []
             try:
                 with prepared_frames(video, source, first, last, self.options["jpeg_quality"], cancel, progress) as resource:
                     for batch_index, batch in enumerate(batches):
@@ -481,7 +517,15 @@ class Processor:
                                 masks = _result_masks(prediction, (source["width"], source["height"]))
                                 if batch_ids is not None:
                                     masks = {key: mask for key, mask in masks.items() if key in batch_ids}
+                                if self.direction == 'forward' and object_references:
+                                    masks = {key: mask for key, mask in masks.items()
+                                             if index >= object_references[str(key)]['frame']}
                                 objects.update(masks)
+                                # Known IDs are staged once even during untracked
+                                # tails; zero masks carry invalid geometry.
+                                declared = batch_ids if batch_ids is not None else objects
+                                for missing in declared-set(masks):
+                                    masks[missing] = np.zeros((source["height"], source["width"]), bool)
                                 if self.backend == "sam21":
                                     mask = masks.get(prompt["object_id"], np.zeros((source["height"], source["width"]), bool))
                                     np.savez_compressed(stage/f"{index:06d}.npz", frame_index=index, roi_id=str(roi_id), mask=mask)
@@ -496,6 +540,27 @@ class Processor:
                         if batch_frames != set(range(first, last)):
                             raise ValueError("Native tracker did not cover the selected source interval; previous export retained")
                         frames.update(batch_frames)
+                        if getattr(tracker, "last_tracking", None):
+                            temporal = deepcopy(tracker.last_tracking)
+                            temporal["roi_pass"] = batch_index
+                            for record in temporal.get("sessions", []):
+                                record["source_interval"] = [x+first for x in record["source_interval"]]
+                                record["seed_frame"] += first
+                            for record in temporal.get("handoffs", []):
+                                record["frame_index"] += first
+                                native_path = native_dir/f"{record['frame_index']:06d}.npz"
+                                with np.load(native_path, allow_pickle=False) as native:
+                                    ids = list(native["out_obj_ids"])
+                                    handoff_mask = native["out_binary_masks"][ids.index(record["object_id"])].copy()
+                                asset = Path("handoffs")/f"pass{batch_index}_{record['direction']}_{record['frame_index']:06d}.npz"
+                                (stage/asset).parent.mkdir(exist_ok=True)
+                                np.savez_compressed(stage/asset, frame_index=record["frame_index"],
+                                                    object_id=record["object_id"], mask=handoff_mask)
+                                record["mask_asset"] = {"path": asset.as_posix(), "format": "native pre-cleanup bool mask"}
+                            for record in temporal.get("terminations", []):
+                                record["last_observed_frame"] += first
+                                record["untracked_interval"] = [x+first for x in record["untracked_interval"]]
+                            temporal_sessions.append(temporal)
                 if len(batches) > 1:
                     # Each partial record is written once, then combined once;
                     # never repeatedly recompress every previous object's masks.
@@ -559,6 +624,11 @@ class Processor:
                     "native_input": {"representation": "displayed JPEG frames", "quality": self.options["jpeg_quality"],
                                      "source_interval": [first, last], "reference_local_frame": reference["frame"]-first},
                     "direction": self.direction, "initialization": self.options["initialization"],
+                    "reference_start_policy": "forward-from-each-object-v2",
+                    "temporal_sessions": temporal_sessions,
+                    "temporal_continuity": ("fresh native history at each recorded window; checked mask-derived click handoff"
+                        if any(t.get("handoffs") for t in temporal_sessions)
+                        else "one native session per object pass; complete history within the selected interval"),
                     "timing": "zero-based original source frames; native input offset restored; no display/event clock inferred"}
                 if references is not None:
                     metadata.update(tracking_mode="joint", roi_ids=[identity for identity, _ in references],

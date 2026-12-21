@@ -49,6 +49,35 @@ class PointPoseTests(unittest.TestCase):
             result=refine_point_tracks(self.tracks,**options)
         return result,decode
 
+    def test_json_refinement_retains_category_and_timestamped_mask_references(self):
+        from video_annotation.rgb_tracking.track_json import export_tracks_json, load_tracks_json
+        self.write_tracks([[([64.,64.],True)], [([65.,64.],True)]], [{'radius':24}], [[64.,64.]])
+        metadata = json.loads(self.tracks.with_suffix('.json').read_text())
+        metadata['point_labels'] = [{'category':'planar', 'properties':['shadows']}]
+        self.tracks.with_suffix('.json').write_text(json.dumps(metadata))
+        native = self.folder/'native_masks'; native.mkdir()
+        (native/'metadata.json').write_text(json.dumps({'native_format':'sam3', 'object_ids':[1]}))
+        for frame in (200,201):
+            np.savez_compressed(native/f'{frame:06d}.npz', frame_index=frame,
+                out_obj_ids=np.array([1]), out_binary_masks=np.ones((1,128,128),bool))
+        pts = np.arange(211)*5000.
+        with patch('video_annotation.rgb_tracking.track_json.probe_video', return_value=(self.source,pts)):
+            public = export_tracks_json(self.tracks, self.folder/'public/tracks.json',
+                mask_sources=[{'point_id':7,'masks':str(native)}])
+            self.tracks = public
+            rng = np.random.default_rng(33)
+            image = rng.integers(0,255,(128,128,3),dtype=np.uint8)
+            result,_ = self.run_refinement([image,image], overlay=False,
+                config={'angles':64,'radii':16,'patch_size':48})
+        refined = Path(result['tracks'])
+        self.assertEqual(refined, public.parent/'refined-similarity/tracks.json')
+        value = load_tracks_json(refined)
+        track = value['tracks'][0]
+        self.assertEqual((track['category'],track['properties']), ('planar',['shadows']))
+        pointer = track['samples'][0][track['columns'].index('mask')]
+        self.assertEqual((refined.parent/pointer['path']).resolve(), native/'000200.npz')
+        self.assertEqual(track['samples'][0][track['columns'].index('timestamp_us')], 1000000.)
+
     def test_real_correlation_small_translation_rotation_scale_and_reuse(self):
         rng=np.random.default_rng(4)
         texture=cv2.GaussianBlur(rng.uniform(15,240,(128,128)).astype(np.float32),(0,0),1)

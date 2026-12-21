@@ -110,7 +110,8 @@ def reference_fingerprint(reference, video):
             del result[key]
     if 'patches' in result:
         for patch in result['patches']:
-            patch.pop('bbox_xywh', None)  # Derived geometry is not new tracking evidence.
+            if patch.get('mask') is not None:
+                patch.pop('bbox_xywh', None)  # Only mask-derived geometry is redundant.
         _, masks = load_patch_regions(reference, video)
         for patch, mask in zip(result['patches'], masks):
             if mask is not None:

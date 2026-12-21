@@ -7,6 +7,26 @@ from pathlib import Path
 import numpy as np
 
 DEFAULT_REACQUIRE_SECONDS = 0.5
+POINT_MODES = ('bounded', 'retain_native')
+
+
+def resolve_point_modes(metadata, point_ids=None, *, backend=None):
+    """Resolve persistent per-ID lifetime behavior, independently of task labels.
+
+    Native TAP predictions retain later reappearances. Unknown legacy/manual
+    exports stay bounded unless their original resolved modes were preserved.
+    """
+    ids = list(metadata.get('point_ids', ()) if point_ids is None else point_ids)
+    stored = metadata.get('track_policy', {}).get('point_modes', {})
+    if not isinstance(stored, dict) or any(mode not in POINT_MODES for mode in stored.values()):
+        raise ValueError('Point lifetime modes must be bounded or retain_native')
+    default = 'retain_native' if (backend or metadata.get('tracker')) == 'tapnextpp' else 'bounded'
+    return {str(identity): stored.get(str(identity), stored.get(identity, default)) for identity in ids}
+
+
+def storage_end_frames(policy):
+    """Stored-row bounds; legacy exports use their last-visible endpoints."""
+    return policy.get('point_storage_end_frames', policy.get('point_end_frames', {}))
 
 
 def validate_reacquire_seconds(value):
@@ -18,14 +38,24 @@ def validate_reacquire_seconds(value):
 class TrackLifecycle:
     """Accept native recovery only within the window since the first missing frame."""
 
-    def __init__(self, point_ids, fps, reacquire_seconds=DEFAULT_REACQUIRE_SECONDS):
+    def __init__(self, point_ids, fps, reacquire_seconds=DEFAULT_REACQUIRE_SECONDS, *, start_frames=None,
+                 point_modes=None):
         if isinstance(fps, bool) or not math.isfinite(fps) or fps <= 0:
             raise ValueError('Source FPS must be positive for track loss timing')
         self.ids = list(point_ids)
+        self.start_frames = [None] * len(self.ids) if start_frames is None else list(start_frames)
+        if len(self.start_frames) != len(self.ids) or any(start is not None and
+                (isinstance(start, bool) or not isinstance(start, (int, np.integer)) or start < 0)
+                for start in self.start_frames):
+            raise ValueError('Track starts must be nonnegative source frames, one per point')
+        self.start_frames = [None if value is None else int(value) for value in self.start_frames]
         self.seconds = validate_reacquire_seconds(reacquire_seconds)
         self.fps = float(fps)
         self.missing_since = [None] * len(self.ids)
         self.last_valid = [None] * len(self.ids)
+        self.last_stored = [None] * len(self.ids)
+        self.point_modes = resolve_point_modes({'point_ids': self.ids,
+            'track_policy': {'point_modes': {} if point_modes is None else point_modes}})
         self.terminated = np.zeros(len(self.ids), bool)
         self.previous_frame = None
 
@@ -38,6 +68,14 @@ class TrackLifecycle:
         accepted = native.copy()
         reset_ids = set(reset_ids)
         for index, good in enumerate(native):
+            if self.start_frames[index] is not None and frame < self.start_frames[index]:
+                accepted[index] = False
+                continue
+            self.last_stored[index] = int(frame)
+            if self.point_modes[str(self.ids[index])] == 'retain_native':
+                if good:
+                    self.last_valid[index] = int(frame)
+                continue
             if self.ids[index] in reset_ids and good:
                 self.terminated[index] = False
                 self.missing_since[index] = None
@@ -58,9 +96,18 @@ class TrackLifecycle:
         return accepted
 
     def metadata(self):
-        return {'version': 1, 'reacquire_seconds': self.seconds, 'source_fps': self.fps,
-                'trimmed_terminal_rows': True,
-                'point_end_frames': {str(identity): frame for identity, frame in zip(self.ids, self.last_valid)}}
+        value = {'version': 1, 'reacquire_seconds': self.seconds, 'source_fps': self.fps,
+                 'trimmed_terminal_rows': True,
+                 'point_modes': dict(self.point_modes),
+                 'point_end_frames': {str(identity): frame for identity, frame in zip(self.ids, self.last_valid)}}
+        if 'retain_native' in self.point_modes.values():
+            value['version'] = 2
+            value['point_storage_end_frames'] = {
+                str(identity): (stored if self.point_modes[str(identity)] == 'retain_native' else valid)
+                for identity, stored, valid in zip(self.ids, self.last_stored, self.last_valid)}
+        if any(start is not None for start in self.start_frames):
+            value['point_start_frames'] = {str(identity): start for identity, start in zip(self.ids, self.start_frames)}
+        return value
 
 
 def trim_terminal_rows(path, ends):
@@ -90,7 +137,8 @@ def trim_terminal_rows(path, ends):
     return count, registrations, models
 
 
-def apply_lifecycle(frames, point_ids, xy, visible, fps, reacquire_seconds=.5, anchors=None):
+def apply_lifecycle(frames, point_ids, xy, visible, fps, reacquire_seconds=.5, anchors=None, *, start_frames=None,
+                    point_modes=None):
     """Apply one shared final lifetime pass to native or manually edited geometry."""
     frames, xy, visible = np.asarray(frames), np.asarray(xy), np.asarray(visible, bool)
     if xy.shape != (len(frames), len(point_ids), 2) or visible.shape != xy.shape[:2] or not np.isfinite(xy).all():
@@ -105,7 +153,7 @@ def apply_lifecycle(frames, point_ids, xy, visible, fps, reacquire_seconds=.5, a
             for row in rows:
                 if row.get('visible') is True:
                     resets.setdefault(int(row['frame']), []).append(int(identity))
-    gate = TrackLifecycle(point_ids, fps, reacquire_seconds)
+    gate = TrackLifecycle(point_ids, fps, reacquire_seconds, start_frames=start_frames, point_modes=point_modes)
     accepted = np.empty_like(visible)
     for index, frame in enumerate(frames):
         accepted[index] = gate.step(int(frame), visible[index], resets.get(int(frame), ()))

@@ -1,5 +1,10 @@
 # Milestones
 
+- 2026-12-21 · Codex and independent reviewers. Added feature-specific
+  references, scoped tracking with overwrite confirmation, single-track
+  correction with optional auto-advance and saved-version rendering.
+  [First steps](src/video_annotation/guides/QUICK_START.md)
+
 - 2026-12-04 · Codex. Added the batch comparison workspace and CLI, frame-matched overlays from saved corrections, and a resizable annotation preview. [Usage](docs/USAGE.md#compare-saved-tracks)
 
 Newest entries first. See PROVENANCE.md for the original workspace history.

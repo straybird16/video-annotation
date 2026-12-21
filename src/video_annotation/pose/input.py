@@ -22,6 +22,7 @@ def patch_supports(tracks, metadata, video, source, selected, radius=None):
             raise ValueError('Corrected point tracks have changed original-track provenance')
         base = json.loads(base_path.with_suffix('.json').read_text())
     ids = base['point_ids']
+    query_frames = base.get('query_frames', [base['query_frame']]*len(ids))
     patches, queries = base.get('query_patches'), base.get('query_points_xy')
     provenance = 'prediction-time query support'
     reference_base = base_path.parent
@@ -32,6 +33,7 @@ def patch_supports(tracks, metadata, video, source, selected, radius=None):
             reference = None
         if reference is not None:
             ids, queries = reference['point_ids'], reference['points_xy']
+            query_frames = reference.get('point_frames', [reference['frame']]*len(ids))
             radii, masks = load_patch_regions(reference, video)
             patches = [dict(radius=r, mask=m) for r,m in zip(radii,masks)]
             provenance = 'saved human reference'
@@ -61,6 +63,7 @@ def patch_supports(tracks, metadata, video, source, selected, radius=None):
         if radius is not None:
             origin += '; explicit radius override'
         result[identity] = dict(radius=float(r),query=point,mask=mask,source=origin,
+                               reference_frame=query_frames[index] if index is not None else metadata['query_frame'],
                                source_metadata=base_path.with_suffix('.json'))
     return result
 

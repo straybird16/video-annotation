@@ -43,7 +43,8 @@ class MaskLabeler(PointLabeler):
     """Reuse PointLabeler navigation, cancel-safe polling, close and event dispatch."""
 
     def __init__(self, controller, processor, *, track=False, overlay=False,
-                 overlay_fps=None, max_width=1280, joint=True, root=None, embedded=False, annotation_tools=True):
+                 overlay_fps=None, max_width=1280, joint=True, root=None, embedded=False, annotation_tools=True,
+                 owner=None):
         try:
             import tkinter as tk
             from tkinter import ttk, messagebox, filedialog, simpledialog
@@ -56,6 +57,7 @@ class MaskLabeler(PointLabeler):
         self.files, self.dialogs = filedialog, simpledialog
         self.Image, self.ImageTk = Image, ImageTk
         self.controller, self.processor = controller, processor
+        self.owner = owner
         self.annotation_tools = annotation_tools
         self.overlay_fps, self.max_width = overlay_fps, max_width
         self.root = root or tk.Tk()
@@ -80,6 +82,8 @@ class MaskLabeler(PointLabeler):
         self.region_cache, self.region_cache_ready = None, False
         self.drag_start = self.drag_end = self.brush_mask = self.brush_last = None
         self.vertices, self.roi_ids, self.loading_fields = [], [], False
+        self._seek_after, self._setting_timeline, self._gui_frame_drafts = None, False, {}
+        self._draft_video = controller.video
         header = ttk.Frame(self.root, padding=6)
         header.pack(fill="x")
         self.title = ttk.Label(header, wraplength=1050)
@@ -96,7 +100,23 @@ class MaskLabeler(PointLabeler):
         self.load_mask_button = self._button(bar, "Load saved mask", self.load_saved_mask)
         self._button(bar, "Undo", self.undo)
         self._button(bar, "Clear prompt", self.clear)
+        self._button(bar, "Fit box to mask", self.fit_mask_bbox)
         self._button(bar, "New ROI", self.new_roi)
+        timeline = ttk.Frame(self.root, padding=(6, 0, 6, 4))
+        timeline.pack(fill='x')
+        ttk.Label(timeline, text='Source frame').pack(side='left', padx=(0, 6))
+        self.seek_var = tk.DoubleVar(value=controller.frame)
+        self.seek_slider = ttk.Scale(timeline, variable=self.seek_var, from_=0,
+            to=controller.source['number_of_frames']-1, command=self.queue_seek)
+        self.seek_slider.pack(side='left', fill='x', expand=True)
+        self.seek_slider.bind('<ButtonRelease-1>', lambda event: self.action(self.flush_seek))
+        self.controls.append(self.seek_slider)
+        self.seek_label = ttk.Label(timeline, width=15)
+        self.seek_label.pack(side='left', padx=6)
+        if owner is None:
+            from video_annotation.rgb_tracking.video_browser import VideoToolbar
+            self.video_toolbar = VideoToolbar(header, controller.videos,
+                current=lambda: self.controller.video, select=self.video_selected)
         body = ttk.Frame(self.root)
         body.pack(fill="both", expand=True)
         self.canvas = tk.Canvas(body, background="#202020", highlightthickness=0)
@@ -169,6 +189,9 @@ class MaskLabeler(PointLabeler):
         self.controls.append(self.initialization_selector)
         self._button(model, "Preview segmentation", self.preview)
         self.use_preview_button = self._button(model, "Use preview as exact region", self.use_preview)
+        if annotation_tools:
+            self._button(model, 'Track boxes: OSTrack', lambda: self.start_ostrack(False))
+            self._button(model, 'OSTrack queued / all', lambda: self.start_ostrack(True))
         text = ttk.Frame(self.root, padding=4)
         text.pack(fill="x")
         ttk.Label(text, text="SAM3.1 text:").pack(side="left")
@@ -194,9 +217,9 @@ class MaskLabeler(PointLabeler):
         if annotation_tools:
             batch = ttk.Frame(self.root, padding=4)
             batch.pack(fill="x")
-            self._button(batch, "Track all", lambda:self.start_batch("track"))
-            self._button(batch, "Render all", lambda:self.start_batch("render"))
-            self._button(batch, "Track + render all", lambda:self.start_batch("both"))
+            self._button(batch, "Track batch", lambda:self.start_batch("track"))
+            self._button(batch, "Render batch", lambda:self.start_batch("render"))
+            self._button(batch, "Track + render batch", lambda:self.start_batch("both"))
             self.skip_existing_var = tk.BooleanVar(value=True)
             reuse = ttk.Checkbutton(batch, text="Reuse completed predictions", variable=self.skip_existing_var)
             reuse.pack(side="left", padx=5)
@@ -223,12 +246,112 @@ class MaskLabeler(PointLabeler):
             self.messages.showerror("Mask annotation failed", str(error), parent=self.root)
 
     def _discard(self):
-        return not (self.controller.dirty or self.queued_prompts) or self.messages.askyesno("Unsaved ROI", "Discard unsaved prompts and queued objects? Saved references remain on disk.", parent=self.root)
+        pending = getattr(self.controller, 'unsaved_frames', [])
+        return not (self.controller.dirty or pending or self.queued_prompts) or self.messages.askyesno("Unsaved ROI", "Discard unsaved prompts and queued objects on this video's frames? Saved references remain on disk.", parent=self.root)
+
+    def processing_videos(self):
+        owner = getattr(self, 'owner', None)
+        if owner is not None:
+            return tuple(owner.processing_videos())
+        toolbar = getattr(self, 'video_toolbar', None)
+        return tuple(toolbar.processing_videos() if toolbar is not None else self.controller.videos)
+
+    def video_selected(self, video, *, confirm=True):
+        """Shared video-browser hook; retain unsaved references until confirmed."""
+        self.controller._idle()
+        index = self.controller.videos.index(video)
+        if index == self.controller.index:
+            return True
+        if confirm and not self._discard():
+            return False
+        if self._seek_after is not None:
+            self.root.after_cancel(self._seek_after)
+            self._seek_after = None
+        self.controller.load(index)
+        self._gui_frame_drafts = {}
+        self.show()
+        return True
+
+    def navigate(self, step):
+        owner = getattr(self, 'owner', None)
+        index = self.controller.index + step
+        if 0 <= index < len(self.controller.videos):
+            select = owner.select_video if owner is not None else self.video_selected
+            return select(self.controller.videos[index])
+        return super().navigate(step)
+
+    def advance_video(self):
+        index = self.controller.index + 1
+        if index == len(self.controller.videos):
+            self.controller.finished = True
+            self.status.set('Saved the final video; queue complete.')
+        elif getattr(self, 'owner', None) is not None:
+            self.owner.select_video(self.controller.videos[index])
+        else:
+            self.video_selected(self.controller.videos[index])
+
+    def save_next(self):
+        self.save()
+        if self.track_var.get():
+            self.start_processing(advance=True)
+        else:
+            self.advance_video()
+
+    def confirm_other_frame_drafts(self):
+        frames = [frame for frame in getattr(self.controller, 'unsaved_frames', [])
+                  if frame != self.controller.frame]
+        if not frames:
+            return True
+        return self.messages.askyesno('Unsaved mask references on other frames',
+            'Unsaved ROI drafts remain on frame(s) '+', '.join(map(str, frames))+
+            '. Discard them and close? Choose No to return and save each ROI.', parent=self.root)
+
+    def close(self):
+        if self.confirm_other_frame_drafts():
+            super().close()
+
+    def queue_seek(self, value):
+        if self._setting_timeline or self.controller.busy:
+            return
+        frame = int(round(float(value)))
+        self.frame_var.set(str(frame))
+        self.seek_label.configure(text=f'{frame} / {self.controller.source["number_of_frames"]-1}')
+        if self._seek_after is not None:
+            self.root.after_cancel(self._seek_after)
+        self._seek_after = self.root.after(60, lambda: self.action(self.flush_seek))
+
+    def flush_seek(self):
+        if self._seek_after is not None:
+            self.root.after_cancel(self._seek_after)
+            self._seek_after = None
+        self.load_frame()
+
+    def load_frame(self):
+        """Keep independent frame drafts, including preview pixels and prompts."""
+        c = self.controller
+        frame = int(self.frame_var.get())
+        if frame == c.frame:
+            return
+        names = ('preview_masks', 'queued_prompts', 'preview_undo', 'editing_preview_id', 'vertices')
+        self._gui_frame_drafts[c.frame] = deepcopy({name: getattr(self, name) for name in names})
+        c.load_frame(frame)
+        self.show()
+        draft = self._gui_frame_drafts.get(frame)
+        if draft:
+            for name, value in deepcopy(draft).items():
+                setattr(self, name, value)
+            self.sync_queue()
+            self.sync_motion_controls()
+            self.preview_info.configure(text=f'{len(self.preview_masks)} restored preview mask(s)' if self.preview_masks else 'No model preview')
+            self.redraw()
+        if c.unsaved_frames:
+            self.status.set('Frame drafts retained. Save each completed ROI before switching videos or processing. Unsaved frame(s): ' + ', '.join(map(str, c.unsaved_frames)))
 
     def _base(self):
         return {"object_id": self.controller.prompt.get("object_id", 1)}
 
     def edit(self, prompt):
+        self.fitted_bbox = None
         self.controller.edit(prompt)
         self.region_cache_ready = False
         self.preview_masks = {}
@@ -245,10 +368,22 @@ class MaskLabeler(PointLabeler):
         self.tool_var.set("Text" if "text" in prompt else "Brush +" if "mask" in prompt else "Polygon" if "polygon_xy" in prompt else "Box" if "bbox_xywh" in prompt else "Clicks")
 
     def show(self):
+        self.fitted_bbox = None
         c = self.controller
+        if getattr(self, '_draft_video', c.video) != c.video:
+            self._gui_frame_drafts = {}
+        self._draft_video = c.video
         self.queued_prompts = []
         self.sync_queue()
         self.frame_var.set(str(c.frame))
+        if hasattr(self, 'seek_slider'):
+            self._setting_timeline = True
+            self.seek_slider.configure(to=c.source['number_of_frames']-1)
+            self.seek_var.set(c.frame)
+            self.seek_label.configure(text=f'{c.frame} / {c.source["number_of_frames"]-1}')
+            self._setting_timeline = False
+        if hasattr(self, 'video_toolbar'):
+            self.video_toolbar.set_current(c.video)
         self.label_var.set(1)
         self.load_prompt_fields()
         self.vertices, self.preview_masks = [], {}
@@ -270,6 +405,35 @@ class MaskLabeler(PointLabeler):
         for identity in self.roi_ids:
             self.listbox.insert("end", f"ROI {identity}" + (" (current)" if identity == c.roi_id else ""))
         self.listbox.selection_set(self.roi_ids.index(c.roi_id))
+
+    def fit_mask_bbox(self):
+        """Preview tight bounds without replacing the mask with a box prompt."""
+        from video_annotation.common.geometry import mask_bbox
+        self.controller._idle()
+        self._prompt_ready()
+        if self.preview_masks:
+            selected = [self.preview_ids[int(i)] for i in self.preview_list.curselection()]
+            if len(selected) != 1:
+                raise ValueError('Select one preview mask before fitting its box')
+            mask = self.preview_masks[selected[0]]
+        else:
+            mask = self.region_mask()
+        if mask is None:
+            raise ValueError('Draw or adopt a mask before fitting its box')
+        self.fitted_bbox = mask_bbox(mask)
+        self.redraw()
+        self.draw_fitted_box()
+        self.status.set(f'Box XYWH: {self.fitted_bbox}. Saved masks automatically include their tight box.')
+        return self.fitted_bbox
+
+    def draw_fitted_box(self):
+        box = getattr(self, 'fitted_bbox', None)
+        if box is not None:
+            self.canvas.delete('mask_bbox')
+            x, y, w, h = box
+            self.canvas.create_rectangle(*self.transform.to_canvas(x, y),
+                *self.transform.to_canvas(x+w, y+h), outline='#55ffbb', width=1,
+                dash=(4, 2), tags='mask_bbox')
 
     def sync_motion_controls(self):
         """Shared poll restoration hook; SAM controls replace point motion controls."""
@@ -474,6 +638,7 @@ class MaskLabeler(PointLabeler):
                 self.canvas.create_line(*sum(([x,y] for x,y in points), []), fill="yellow", width=2)
             for x,y in points:
                 self.canvas.create_oval(x-3,y-3,x+3,y+3,fill="yellow")
+        self.draw_fitted_box()
 
     def click(self, event, label=None):
         if self.controller.busy or self.tool_var.get() != "Clicks":
@@ -895,8 +1060,10 @@ class MaskLabeler(PointLabeler):
         window = self.tk.Toplevel(self.root)
         window.title("SAM memory and run limits")
         window.transient(self.root.winfo_toplevel())
-        fields = (("state_device", "History device", "cpu/cuda; full temporal history is retained"),
-                  ("objects_per_pass", "Objects per pass", "auto: 1 for long clips; 0: all objects; 1: lowest history cost"),
+        fields = (("state_device", "History device", "SAM3.1 default cuda; native history is retained within each session"),
+                  ("objects_per_pass", "Objects per pass", "Default 1; bounded temporal sessions require one object per pass"),
+                  ("temporal_window_frames", "Temporal session frames", "SAM3.1 default 1024; checked mask-to-click handoff; 0 keeps complete history"),
+                  ("handoff_min_iou", "Minimum handoff IoU", "Default 0.5; failed shared-frame identity check preserves previous export"),
                   ("ram_reserve_gb", "Free RAM reserve (GiB)", "Stop before available RAM falls below this; 0 disables the guard"),
                   ("vram_reserve_gb", "Free VRAM reserve (GiB)", "Stop before free GPU memory falls below this; 0 disables the guard"),
                   ("max_frames", "Maximum frames", "Blank: full video; positive integer: bounded trial"))
@@ -926,6 +1093,8 @@ class MaskLabeler(PointLabeler):
             raise ValueError("Maximum frames must be positive or blank")
         options = {**self.processor.options, "state_device":values["state_device"],
                    "objects_per_pass":None if limit in ("", "auto") else int(limit),
+                   "temporal_window_frames":int(values.get("temporal_window_frames", self.processor.options["temporal_window_frames"])),
+                   "handoff_min_iou":float(values.get("handoff_min_iou", self.processor.options["handoff_min_iou"])),
                    "ram_reserve_gb":float(values["ram_reserve_gb"]),
                    "vram_reserve_gb":float(values["vram_reserve_gb"])}
         self.processor.set_backend(self.processor.backend, options)
@@ -933,14 +1102,43 @@ class MaskLabeler(PointLabeler):
         self.backend_options[self.processor.backend] = deepcopy(self.processor.options)
         self.status.set(f"SAM limits applied: history {options['state_device']}; objects/pass {limit or 'auto'}; RAM/VRAM reserve {options['ram_reserve_gb']:g}/{options['vram_reserve_gb']:g} GiB; frames {maximum or 'all'}.")
 
+    def start_ostrack(self, all_videos=False):
+        self.controller._idle()
+        if self.controller.dirty or getattr(self.controller,'unsaved_frames',[]) or self.queued_prompts:
+            raise ValueError('Save the current reference masks before OSTrack tracking')
+        from video_annotation.rgb_tracking.ostrack import Processor as BoxProcessor
+        videos=self.processing_videos() if all_videos else [self.controller.video]
+        options=getattr(self.owner,'backend_options',{}).get('ostrack')
+        if getattr(getattr(self.owner,'processor',None),'backend',None)=='ostrack':
+            options=self.owner.processor.backend_options
+        from ..rgb_tracking.ostrack import paths_for
+        from ..rgb_tracking.overwrite import confirm_overwrite
+        processor=BoxProcessor(options,max_frames=self.processor.max_frames)
+        paths = [paths_for(v, processor.options)["tracks"] for v in videos]
+        if not confirm_overwrite(self, [p for p in paths if p.is_file()]):
+            return
+        self._launch(lambda:processor.process_all(videos,force=True,mode='both' if self.overlay_var.get() else 'track',
+            overlay_fps=self.overlay_fps,max_width=self.max_width,cancel=self.cancel.is_set,
+            progress=lambda message:self.events.put(('progress',message))))
+
     def start_batch(self, mode):
         self.controller._idle()
-        if self.controller.dirty or self.queued_prompts:
+        if self.controller.dirty or getattr(self.controller, 'unsaved_frames', []) or self.queued_prompts:
             raise ValueError("Save the current masks before processing the saved video queue")
-        videos = tuple(self.controller.videos)
+        videos = self.processing_videos()
+        if not videos:
+            raise ValueError('Add videos to the queue, or select All videos')
         options = dict(mode=mode, joint=bool(self.joint_var.get()), skip_existing=bool(self.skip_existing_var.get()),
                        overlay_fps=self.overlay_fps,max_width=self.max_width,cancel=self.cancel.is_set,
                        progress=lambda message:self.events.put(("progress",message)))
+        if mode != "render" and not options["skip_existing"]:
+            from .annotations import saved_references
+            from .workflow import prediction_files
+            from ..rgb_tracking.overwrite import confirm_overwrite
+            paths = [p for v in videos for p in prediction_files(v, self.processor.backend,
+                     list(saved_references(v, source_root=self.processor.source_root)), options["joint"]) if p.is_file()]
+            if not confirm_overwrite(self, paths):
+                return
         self._launch(lambda:self.processor.process_all(videos,**options))
 
     def start_processing(self, advance=False, all_saved=False):
@@ -952,6 +1150,11 @@ class MaskLabeler(PointLabeler):
         jobs = [(identity,None) for identity in c.saved_rois()] if advance or all_saved else [(c.roi_id,deepcopy(c.current_reference()))]
         overlay = bool(self.overlay_var.get())
         joint = self.processor.backend == "sam31" and self.joint_var.get() and len(jobs) > 1
+        from .workflow import prediction_files
+        from ..rgb_tracking.overwrite import confirm_overwrite
+        paths = prediction_files(video, self.processor.backend, [key for key, _ in jobs], joint)
+        if not confirm_overwrite(self, [p for p in paths if p.is_file()]):
+            return
         def work():
             if joint:
                 return self.processor.process_many(video,[identity for identity,_ in jobs],overlay=overlay,

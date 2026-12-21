@@ -52,6 +52,13 @@ def _metadata_ids(value,mapping):
     ends=value.get('track_policy',{}).get('point_end_frames')
     if ends is not None:
         value['track_policy']['point_end_frames']={str(mapping[int(i)]):end for i,end in ends.items()}
+    starts=value.get('track_policy',{}).get('point_start_frames')
+    if starts is not None:
+        value['track_policy']['point_start_frames']={str(mapping[int(i)]):start for i,start in starts.items()}
+    for key in ('point_modes', 'point_storage_end_frames'):
+        entries=value.get('track_policy',{}).get(key)
+        if entries is not None:
+            value['track_policy'][key]={str(mapping[int(i)]):entry for i,entry in entries.items()}
     anchors=value.get('manual_edits',{}).get('anchors')
     if anchors is not None:
         value['manual_edits']['anchors']={str(mapping[int(i)]):rows for i,rows in anchors.items()}

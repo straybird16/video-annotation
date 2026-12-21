@@ -44,7 +44,7 @@ class MaskTrackReview(ttk.Frame if ttk is not None else object):
         self.anchor_frames, self._anchor_labels = [], []
         self._anchor_list_identity = None
         self.path_var = tk.StringVar(value="Open a SAM track metadata.json; source masks are preserved.")
-        self.frame_var, self.step_var, self.object_var = tk.StringVar(value="0"), tk.StringVar(value="30"), tk.StringVar()
+        self.frame_var, self.step_var, self.object_var = tk.StringVar(value="0"), tk.StringVar(value="16"), tk.StringVar()
         self.method_var = tk.StringVar(value=next(iter(INTERPOLATION)))
         self.output_var = tk.StringVar()
         self.show_others = tk.BooleanVar(value=True)
@@ -160,6 +160,28 @@ class MaskTrackReview(ttk.Frame if ttk is not None else object):
             initialdir=ROOT/"data/pseudo-ground-truths", filetypes=[("SAM track metadata", "metadata.json"), ("JSON", "*.json")])
         if filename:
             self.load_path(filename)
+
+    def video_selected(self, video):
+        if self.cache:
+            self.cache.clear()
+        self.model = self.cache = None
+        self._anchor_list_identity = None
+        self._anchor_labels = []
+        self.anchors.delete(0, 'end')
+        self.canvas.delete('all')
+        self.path_var.set(f'Selected: {video}')
+        sam = getattr(self.owner, 'mask_labeler', None)
+        if sam is None and hasattr(self.owner, 'ensure_mask_labeler'):
+            sam = self.owner.ensure_mask_labeler()
+        if sam is not None:
+            from .annotations import saved_references
+            ids = list(saved_references(video, source_root=sam.processor.source_root))
+            paths = sam.processor.saved_exports(video, ids, joint=sam.joint_var.get()) if ids else []
+            if paths:
+                self.load_path(paths[0]/'metadata.json', confirm=False)
+                return True
+        self.set_status('No saved mask tracks for this video. Track saved ROIs first, or open metadata.json.')
+        return False
 
     def load_path(self, path, *, confirm=True):
         if self.busy or (confirm and not self.can_leave()):

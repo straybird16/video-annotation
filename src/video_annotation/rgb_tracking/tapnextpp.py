@@ -16,6 +16,7 @@ import time
 import numpy as np
 
 from ..paths import workspace_root, models_root
+from ..common.gpu_lifecycle import model_lease, release_model
 
 ROOT = workspace_root()
 DEFAULT_REPO = models_root() / "TAPNextPP"
@@ -82,7 +83,10 @@ class Tracker:
     """One recurrent video stream; temporal chunks are not independent videos."""
 
     def __init__(self, *, repo=DEFAULT_REPO, checkpoint=None, resolution=512,
-                 device="cuda", precision="auto", compile_model=False, threads=8):
+                 device="cuda", precision="auto", compile_model=False, threads=8,
+                 smoothing_seconds=0.1):
+        from .smoothing import validate_window
+        self.smoothing_seconds = validate_window(smoothing_seconds)
         if resolution not in (256, 512):
             raise ValueError("use resolution 256 or 512 with its matching checkpoint")
         repo = Path(repo).resolve()
@@ -91,8 +95,6 @@ class Tracker:
             raise ValueError(f"TAPNext++ is not installed at {repo}; see docs/INSTALLATION.md")
         sys.path.insert(0, str(repo))
         import torch
-        from tapnet.tapnextpp.votsp2026.model import TAPNextPP
-
         self.torch = torch
         self.device = torch.device(device)
         if self.device.type == "cuda" and not torch.cuda.is_available():
@@ -108,13 +110,30 @@ class Tracker:
         self.precision = ("float16" if self.device.type == "cuda" else "none") if precision == "auto" else precision
         if self.device.type == "cpu" and self.precision != "none":
             raise ValueError("CPU inference uses --precision none")
-        self.model = TAPNextPP.from_checkpoint(
-            self.checkpoint, device=self.device, input_resolution=resolution,
-            compile_model=compile_model)._model
+        self.compile_model = compile_model
+        self.model = None
         self.state = None
         self.frames_seen = 0
         self.query_count = None
         self.source_size = None
+        with model_lease(self):
+            self._ensure_loaded()
+
+    def _ensure_loaded(self):
+        """An idle wrapper may have been evicted by a SAM operation in another tab."""
+        if self.model is None:
+            from tapnet.tapnextpp.votsp2026.model import TAPNextPP
+            self.model = TAPNextPP.from_checkpoint(
+                self.checkpoint, device=self.device, input_resolution=self.resolution,
+                compile_model=self.compile_model)._model
+
+    def _release_gpu_model(self):
+        self.reset()
+        self.model = None
+
+    def close(self):
+        """Release weights and recurrent tensors; the wrapper can load again."""
+        release_model(self)
 
     def synchronize(self):
         if self.device.type == "cuda":
@@ -132,6 +151,13 @@ class Tracker:
         points_xy is required only for the first chunk and refers to that
         chunk's first frame. No manual timestamp shift or cache slicing occurs.
         """
+        with model_lease(self):
+            self._ensure_loaded()
+            if self.state is None and points_xy is None:
+                raise ValueError('TAPNext++ stream was reset/released; supply initial queries to restart')
+            return self._infer(frames_bgr, points_xy)
+
+    def _infer(self, frames_bgr, points_xy=None):
         torch = self.torch
         if not frames_bgr:
             raise ValueError("empty frame chunk")

@@ -11,7 +11,7 @@ from uuid import uuid4
 import numpy as np
 
 from video_annotation.common.validation import require_no_output_references
-from .lifecycle import apply_lifecycle, validate_reacquire_seconds
+from .lifecycle import apply_lifecycle, resolve_point_modes, storage_end_frames, validate_reacquire_seconds
 from .manual_tracks import TrackEdits
 from .render import point_groups
 from .tapnextpp import contained_path
@@ -48,12 +48,28 @@ def _source_fps(path, metadata):
     return fps
 
 
-def _predictions(path, target, metadata, frames, xy, accepted, policy, labels=None):
+def _predictions(path, target, metadata, frames, xy, accepted, policy, labels=None, model=None):
     ids = metadata['point_ids']
     positions = {identity: index for index, identity in enumerate(ids)}
     start = int(frames[0])
+    starts = metadata.get('query_frames', [start] * len(ids))
     before = suppressed = saved = 0
     keys = set()
+    if labels is not None:
+        # The manual writer already preserves native columns and invalidates
+        # only changed pose/geometry. Do not synthesize a lossy second format.
+        with path.open(newline='') as source:
+            for row in csv.DictReader(source):
+                frame, identity = int(row['frame']), int(row['point_id'])
+                keys.add((frame, identity))
+                before += 1
+                suppressed += row['visible'] == '1' and not accepted[frame-start, positions[identity]]
+        # Mask references are relative to the published files, not the staging area.
+        base = contained_path(path.parent/metadata['manual_edits']['base_tracks'], 'data')
+        saved = model._write_rows(target, xy, accepted, labels, mask_dirs=(base.parent, path.parent))
+        return before, suppressed, saved, keys
+    ends = storage_end_frames(policy)
+    observed = {str(identity): None for identity in ids}
     with path.open(newline='') as source, target.open('w', newline='') as output:
         reader = csv.DictReader(source)
         fields = reader.fieldnames
@@ -67,30 +83,21 @@ def _predictions(path, target, metadata, frames, xy, accepted, policy, labels=No
             before += 1
             good = bool(accepted[index, point])
             suppressed += row['visible'] == '1' and not good
-            if labels is not None:
-                continue
-            end = policy['point_end_frames'][str(identity)]
-            if end is None or frame > end:
+            end = ends[str(identity)]
+            if end is None or frame > end or frame < starts[point]:
                 continue
             row['visible'] = int(good)
-            if not good:
+            if not good and score == 'quality_score' and float(row[score]) > 0:
                 row[score] = -max(abs(float(row[score])), 1e-12)
             writer.writerow(row)
+            observed[str(identity)] = frame
             saved += 1
-        if labels is not None:
-            for index, frame in enumerate(frames):
-                for point, identity in enumerate(ids):
-                    end = policy['point_end_frames'][str(identity)]
-                    if end is None or frame > end:
-                        continue
-                    good = bool(accepted[index, point])
-                    row = dict.fromkeys(fields, '')
-                    row.update(frame=int(frame), point_id=identity, x=xy[index, point, 0], y=xy[index, point, 1],
-                               visible=int(good), **{score:1 if good else -1})
-                    if 'manual_origin' in fields:
-                        row['manual_origin'] = labels[index, point]
-                    writer.writerow(row)
-                    saved += 1
+    if 'point_storage_end_frames' in policy:
+        # A legacy TAP export may already have discarded its later samples.
+        # Never claim that cleanup recovered rows absent from the input.
+        for identity, mode in policy['point_modes'].items():
+            if mode == 'retain_native':
+                policy['point_storage_end_frames'][identity] = observed[identity]
     return before, suppressed, saved, keys
 
 
@@ -107,7 +114,7 @@ def _quality(path, target, metadata, frames, accepted, policy, expected_keys):
             if key in keys or key not in expected_keys:
                 raise ValueError(f'Quality rows do not match prediction IDs/frames: {path}')
             keys.add(key)
-            end = policy['point_end_frames'][str(identity)]
+            end = storage_end_frames(policy)[str(identity)]
             if end is None or frame > end:
                 continue
             good = bool(accepted[frame-int(frames[0]), positions[identity]])
@@ -137,6 +144,8 @@ def _prepare(path, metadata, stage, seconds, plans):
             frames, xy, visible = _dense(prepared['csv'], prepared['metadata'])
             if not np.array_equal(frames, model.frames):
                 raise ValueError('Cleaned base must preserve the manual source interval')
+            # Use the same cleaned rows and storage bounds for preview and export.
+            model.tracks, model.metadata = prepared['csv'], prepared['metadata']
             model.original_xy, model.original_visible = xy, visible
             manual['base_tracks_sha256'] = file_digest(prepared['csv'])
             manual['base_metadata_sha256'] = file_digest(prepared['json'])
@@ -146,14 +155,16 @@ def _prepare(path, metadata, stage, seconds, plans):
         size = metadata.get('source_size_px')
         if size is not None:
             visible &= np.all((xy >= 0) & (xy < size), axis=-1)
-        accepted, policy = apply_lifecycle(frames, metadata['point_ids'], xy, visible, fps, seconds)
+        accepted, policy = apply_lifecycle(frames, metadata['point_ids'], xy, visible, fps, seconds,
+            start_frames=metadata.get('query_frames'), point_modes=resolve_point_modes(metadata))
     pending_csv, pending_json = stage/'tracks.csv', stage/'metadata.json'
-    before, suppressed, saved, keys = _predictions(path, pending_csv, metadata, frames, xy, accepted, policy, labels)
+    before, suppressed, saved, keys = _predictions(path, pending_csv, metadata, frames, xy, accepted, policy,
+                                                  labels, model if manual is not None else None)
     metadata.update(track_policy=policy, point_rows=saved, tracks_bytes=pending_csv.stat().st_size,
                     tracks_sha256=file_digest(pending_csv))
     metadata.setdefault('query_points_xy', xy[0].tolist())
-    metadata['visibility'] = ('visibility and bounded source-time reacquisition accepted; terminal tails absent; '
-                              'explicit visible manual anchors may restart their point')
+    metadata['visibility'] = ('per-ID lifetime policy; retain_native preserves later reappearances and native samples; '
+                              'bounded tracks end after the source-time grace; explicit manual End remains authoritative')
     updates = {path:pending_csv}
     summary = deepcopy(metadata.get('quality_summary', {}))
     if metadata.get('quality_file'):
@@ -227,7 +238,8 @@ def cleanup_saved_tracks(paths, reacquire_seconds=.5, dry_run=False):
         ordered.append(path)
     for path in paths:
         visit(path)
-    with tempfile.TemporaryDirectory(prefix='point-lifetime-cleanup-') as temporary:
+    with tempfile.TemporaryDirectory(prefix='.point-lifetime-cleanup-',
+                                     dir=paths[0].parent if paths else None) as temporary:
         plans = {}
         for index, path in enumerate(ordered):
             stage = Path(temporary)/str(index); stage.mkdir()

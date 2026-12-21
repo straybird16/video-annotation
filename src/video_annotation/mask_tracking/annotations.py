@@ -12,9 +12,11 @@ import numpy as np
 
 from video_annotation.common.annotations import bounds
 from video_annotation.rgb_tracking.annotations import AmbiguousReferenceOrientation, discover_videos, sequence_id
-from video_annotation.rgb_tracking.tapnextpp import ROOT, contained_path, video_frames, write_json
+from video_annotation.rgb_tracking.tapnextpp import ROOT, contained_path, write_json
+from video_annotation.common.frame_reader import read_video_frame
 from video_annotation.rgb_tracking.video_geometry import DISPLAY_COORDINATE_SPACE, display_rotation
-from video_annotation.rgb_tracking.reference_store import collection_root, ensure_reference_owner, reference_location
+from video_annotation.rgb_tracking.reference_store import (collection_root, ensure_reference_owner, reference_location,
+                                                            existing_references, select_reference)
 from video_annotation.common.video import probe_video
 
 
@@ -38,22 +40,27 @@ def next_roi_id(video, *, source_root=None):
 
 
 def saved_references(video, *, conflicts=None, source_root=None):
-    """Read old source-side ROIs, preferring canonical collection references."""
-    video = contained_path(video, "data")
-    found = {}
-    roots = (video.with_name(video.name + ".rois"), video.parent / "ROI",
-             reference_path(video, source_root=source_root).parent.parent)
-    for root in roots:
-        for path in sorted(root.glob("*/reference.json")):
+    """Find all source-owned ROIs, independently of the selected queue root."""
+    video = contained_path(video, 'data')
+    canonical_root = reference_path(video, source_root=source_root).parent.parent
+    candidates = existing_references(video, 'masks')
+    for root in (video.with_name(video.name + '.rois'), video.parent / 'ROI', canonical_root):
+        for path in sorted(root.glob('*/reference.json')):
             try:
                 value = json.loads(path.read_text())
-                if (path.parent / value["source"]).resolve() == video:
-                    identity = safe_roi(path.parent.name)
-                    if conflicts is not None and identity in found:
-                        conflicts.append(f"ROI {identity} exists in both layouts; using {path}. The other reference is preserved at {found[identity]}.")
-                    found[identity] = contained_path(path, "data")
+                if (path.parent / value['source']).resolve() == video:
+                    candidates.append(contained_path(path, 'data'))
             except (KeyError, TypeError, ValueError) as exc:
-                raise ValueError(f"Invalid mask reference {path}: {exc}") from exc
+                raise ValueError(f'Invalid mask reference {path}: {exc}') from exc
+    by_id = {}
+    for path in sorted(set(candidates)):
+        by_id.setdefault(safe_roi(path.parent.name), []).append(path)
+    found = {}
+    for identity, paths in by_id.items():
+        canonical = canonical_root / identity / 'reference.json'
+        found[identity] = select_reference(paths, 'masks', canonical=canonical)
+        if conflicts is not None and len(paths) > 1:
+            conflicts.append(f'ROI {identity}: using {found[identity]}; other copies are preserved.')
     return dict(sorted(found.items(), key=lambda item: (not item[0].isdigit(), int(item[0]) if item[0].isdigit() else item[0])))
 
 
@@ -153,6 +160,9 @@ def validate_reference(value, video, *, path=None, source=None, allow_legacy=Fal
             "display_rotation_degrees": rotation, "_reference_path": str(path)}
     if value.get('source_root'):
         result['source_root'] = value['source_root']
+    if 'mask' in prompt:
+        from video_annotation.common.geometry import mask_bbox
+        result['bbox_xywh'] = mask_bbox(mask_array(prompt['mask'], (width, height), path.parent))
     return result
 
 
@@ -191,10 +201,11 @@ class MaskController:
         self.videos = [contained_path(p, "data") for p in videos]
         self.source_root = contained_path(source_root or source_dir, 'data') if source_root or source_dir else None
         self.default_frame = frame
-        self.reader = reader or (lambda video, index: next(video_frames(video, index, 1), None))
+        self.reader = reader or read_video_frame
         self.busy = self.dirty = self.finished = False
         self.index = 0
         self.roi_id, self.prompt, self.undo_stack = "1", {}, []
+        self._frame_drafts = {}
         self.load(0)
 
     @property
@@ -211,6 +222,23 @@ class MaskController:
 
     def saved_rois(self):
         return list(saved_references(self.video, source_root=self.source_root))
+
+    @property
+    def unsaved_frames(self):
+        return sorted({frame for frame, draft in self._frame_drafts.items()
+                       if frame != self.frame and draft['dirty']} |
+                      ({self.frame} if self.dirty else set()))
+
+    def _remember_frame(self):
+        if not self.prompt and not self.dirty and not self.reference_file.is_file():
+            self._frame_drafts.pop(self.frame, None)
+            return
+        self._frame_drafts[self.frame] = deepcopy({key: getattr(self, key) for key in
+            ('roi_id', 'prompt', 'undo_stack', 'dirty', 'reference_notice', '_reference_file')})
+
+    def _new_identity(self):
+        occupied = set(self.saved_rois()) | {draft['roi_id'] for draft in self._frame_drafts.values()}
+        return next(str(i) for i in range(1, len(occupied)+2) if str(i) not in occupied)
 
     def _load(self, index, roi_id=None):
         self._idle()
@@ -242,13 +270,16 @@ class MaskController:
 
     def load(self, index):
         self._load(index)
+        self._frame_drafts = {}
 
     def select_roi(self, roi_id):
+        previous_frame = self.frame
         self._load(self.index, str(roi_id))
+        self._frame_drafts.pop(previous_frame, None)
 
     def new_roi(self):
         self._idle()
-        identity = next_roi_id(self.video, source_root=self.source_root)
+        identity = self._new_identity()
         self.roi_id, self._reference_file = identity, reference_path(self.video, identity, source_root=self.source_root)
         self.prompt, self.undo_stack, self.dirty, self.reference_notice = {}, [], False, ""
 
@@ -256,11 +287,23 @@ class MaskController:
         self._idle()
         if isinstance(index, bool) or not isinstance(index, int) or not 0 <= index < self.source["number_of_frames"]:
             raise ValueError("Frame is outside the video")
+        if index == self.frame:
+            return
         image = self.reader(self.video, index)
         if image is None:
             raise ValueError(f"Cannot read source frame {index}")
-        self.image, self.frame, self.prompt = image, index, {}
-        self.undo_stack, self.dirty = [], True
+        self._remember_frame()
+        draft = self._frame_drafts.get(index)
+        if draft is None:
+            # Seeking creates an independent reference, never moves the existing
+            # object's annotation to another time. Saved ROIs remain selectable.
+            identity = self._new_identity()
+            draft = dict(roi_id=identity, prompt={}, undo_stack=[], dirty=False,
+                         reference_notice='', _reference_file=reference_path(
+                             self.video, identity, source_root=self.source_root))
+        self.image, self.frame = image, index
+        for key, value in deepcopy(draft).items():
+            setattr(self, key, value)
 
     def edit(self, prompt):
         self._idle()
@@ -343,6 +386,7 @@ class MaskController:
             rollback_mask.unlink(missing_ok=True)
         self._reference_file = path
         self.prompt, self.dirty, self.reference_notice = deepcopy(value["prompt"]), False, ""
+        self._remember_frame()
         return value
 
     def delete_roi(self):
@@ -350,10 +394,17 @@ class MaskController:
         self._idle()
         identity = safe_roi(self.roi_id)
         folders = []
-        for layout, root in (("canonical", reference_path(self.video, source_root=self.source_root).parent.parent),
-                             ("ROI", self.video.parent/"ROI"),
-                             ("per_video", self.video.with_name(self.video.name+".rois"))):
+        roots = [("canonical", reference_path(self.video, source_root=self.source_root).parent.parent),
+                 ("ROI", self.video.parent/"ROI"),
+                 ("per_video", self.video.with_name(self.video.name+".rois"))]
+        roots.extend((f'central_{index}', path.parent.parent) for index, path in
+                     enumerate(existing_references(self.video, 'masks')) if path.parent.name == identity)
+        seen = set()
+        for layout, root in roots:
             folder = root/identity
+            if folder in seen:
+                continue
+            seen.add(folder)
             path = folder/"reference.json"
             if not path.is_file():
                 continue
@@ -381,6 +432,8 @@ class MaskController:
                 target.rename(folder)
             shutil.rmtree(history)
             raise
+        self._frame_drafts = {frame: draft for frame, draft in self._frame_drafts.items()
+                              if draft['roi_id'] != identity}
         self._load(self.index)
         return history
 

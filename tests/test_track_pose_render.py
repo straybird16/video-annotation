@@ -60,11 +60,11 @@ class TrackPoseRenderTests(unittest.TestCase):
                  patch.object(render, 'video_frames', side_effect=decode), \
                  patch.object(render, 'H264Writer', Writer), \
                  patch('video_annotation.pose.overlay.draw_point_pose_rows', wraps=draw_point_pose_rows) as draw:
-                render.render_tracks(tracks, target, max_width=64, render_options={'show_pose':False})
+                render.render_tracks(tracks, target, max_width=64, render_options={'show_pose':False, 'source_resolution':False})
                 baseline = [image.copy() for image in images]; images.clear()
                 draw.assert_not_called()
                 result = render.render_tracks(tracks, target, max_width=64,
-                    render_options={'show_pose':True, 'pose_alpha':.4})
+                    render_options={'show_pose':True, 'pose_alpha':.4, 'source_resolution':False})
                 self.assertFalse(result['reused'])  # A point-only cache must regenerate.
                 self.assertTrue(result['pose_overlay'])
                 self.assertEqual(draw.call_count, 3)
@@ -79,7 +79,7 @@ class TrackPoseRenderTests(unittest.TestCase):
                 np.testing.assert_array_equal(images[1][22:27, 20:24], baseline[1][22:27, 20:24])
                 np.testing.assert_array_equal(images[2], baseline[2])
                 reused = render.render_tracks(tracks, target, max_width=64,
-                    render_options={'show_pose':True, 'pose_alpha':.4})
+                    render_options={'show_pose':True, 'pose_alpha':.4, 'source_resolution':False})
                 self.assertTrue(reused['reused'])
                 self.assertEqual(draw.call_count, 3)
 

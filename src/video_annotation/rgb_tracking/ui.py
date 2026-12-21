@@ -173,7 +173,7 @@ def configure_style(root):
     style.layout('Workspace.TNotebook.Tab', [])
     style.configure('Mast.TFrame', background=ink)
     style.configure('Mast.TLabel', background=ink, foreground='#ffffff', font=(family, 16, 'bold'))
-    style.configure('Nav.TButton', font=(family, 12, 'bold'), padding=(14, 8), background=ink,
+    style.configure('Nav.TButton', font=(family, 12, 'bold'), width=0, padding=(11, 8), background=ink,
                     foreground='#dce7eb', borderwidth=0, relief='flat', anchor='center')
     style.map('Nav.TButton', background=[('active', '#304658')], foreground=[('active', 'white')])
     style.configure('Active.Nav.TButton', background='#e0f3ef', foreground='#144f50')
@@ -202,8 +202,9 @@ def show_guide(parent, path):
     from tkinter import ttk
     path = Path(path)
     window = tk.Toplevel(parent)
-    window.title('Point tracking · help and parameters')
-    window.geometry('980x760')
+    window.title('Video Annotation · ' + path.stem.replace('_', ' ').title())
+    window.geometry(f"{min(980, window.winfo_screenwidth()-50)}x{min(760, window.winfo_screenheight()-80)}")
+    window.bind("<Escape>", lambda _: window.destroy())
     window.transient(parent.winfo_toplevel())
     family, size = font_family(parent.winfo_toplevel()), tk.IntVar(window, value=15)
     bar = ttk.Frame(window, padding=10)
@@ -240,7 +241,7 @@ def show_guide(parent, path):
             text.insert('end', _plain(line.lstrip('#').strip())+'\n', 'heading')
         elif line.startswith('|'):
             columns = [_plain(part.strip()) for part in line.strip('|').split('|')]
-            if not columns or columns[0] in ('Parameter', 'Artifact') or set(''.join(columns)) <= {'-', ':', ' '}:
+            if not columns or columns[0] in ('Parameter', 'Artifact', 'Feature', 'Shortcut') or set(''.join(columns)) <= {'-', ':', ' '}:
                 continue
             label = columns[0]+(f' · default {columns[1]}' if len(columns) == 3 else '')
             text.insert('end', label+'\n', 'parameter')

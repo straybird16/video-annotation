@@ -5,12 +5,14 @@ zero-based JPEG directory, never independently decodes or rotates a source video
 Models persist across jobs; per-image/per-video inference state never does.
 """
 from concurrent.futures import CancelledError
-from contextlib import contextmanager, nullcontext
+from collections import OrderedDict
+from contextlib import contextmanager, nullcontext, closing
 from dataclasses import dataclass, field
 import gc
 import hashlib
 from importlib import metadata as import_metadata, util as import_util
 import inspect
+import math
 from pathlib import Path
 import subprocess
 import sys
@@ -23,6 +25,7 @@ import numpy as np
 
 from .memory import MemoryGuard, MemoryLimitError, is_allocation_error
 from ..paths import models_root
+from ..common.gpu_lifecycle import model_lease, release_model
 
 
 NAMES = ("sam21", "sam31")
@@ -31,6 +34,106 @@ DEFAULT_CHECKPOINTS = {
     "sam31": models_root() / "checkpoints/sam3.1/sam3.1_multiplex.pt",
 }
 SAM21_CONFIG = "configs/sam2.1/sam2.1_hiera_l.yaml"
+SAM31_FRAME_CACHE = 8
+SAM31_TEMPORAL_WINDOW = 1024
+# CPU-history admission planning margin; CUDA history uses measured runtime guards.
+SAM31_HISTORY_BYTES_PER_FRAME = 32 * 1024**2
+_FRAME_LOADER_LOCK = threading.RLock()
+
+
+class BoundedImageFrameLoader:
+    """Native-normalized JPEG frames with an eight-frame CPU LRU, no preload.
+
+    SAM's image path already supports indexable frame providers and transfers
+    only selected frames to its model device. Eviction affects decoded RGB
+    frames only; all temporal tracking/memory state stays native and intact.
+    """
+    def __init__(self, paths, image_size, img_mean, img_std, native_io, capacity=SAM31_FRAME_CACHE):
+        self.paths, self.image_size = paths, image_size
+        self.capacity, self.cache = capacity, OrderedDict()
+        self.native_io, self.torch = native_io, native_io.torch
+        self.img_mean = self.torch.tensor(img_mean, dtype=self.torch.float16)[:, None, None]
+        self.img_std = self.torch.tensor(img_std, dtype=self.torch.float16)[:, None, None]
+        self.video_height = self.video_width = None
+        self[0]  # Determine native geometry without decoding every frame.
+
+    def __len__(self):
+        return len(self.paths)
+
+    @property
+    def shape(self):
+        return (len(self), 3, self.image_size, self.image_size)
+
+    @property
+    def device(self):
+        return self.torch.device('cpu')
+
+    def __getitem__(self, index):
+        if isinstance(index, slice):
+            return self.torch.stack([self[i] for i in range(*index.indices(len(self)))])
+        if isinstance(index, (list, tuple)) or getattr(index, 'ndim', 0) > 0:
+            if hasattr(index, 'detach'):
+                index = index.detach().cpu().tolist()
+            elif hasattr(index, 'tolist'):
+                index = index.tolist()
+            return self.torch.stack([self[i] for i in index])
+        if hasattr(index, 'item'):
+            index = index.item()
+        if isinstance(index, (int, np.integer)) and not isinstance(index, (bool, np.bool_)) and index < 0:
+            index += len(self)
+        index = _integer(index, 'frame index')
+        if index >= len(self):
+            raise IndexError(index)
+        if index in self.cache:
+            self.cache.move_to_end(index)
+            return self.cache[index]
+        image, height, width = self.native_io._load_img_as_tensor(self.paths[index], self.image_size)
+        if self.video_height is not None and (height, width) != (self.video_height, self.video_width):
+            raise ValueError('Native JPEG frame dimensions changed within the prepared video')
+        self.video_height, self.video_width = height, width
+        # Exactly the native synchronous JPEG path: cast to half, then perform
+        # in-place half-precision mean/std normalization on the CPU.
+        image = image.to(dtype=self.torch.float16)
+        image -= self.img_mean
+        image /= self.img_std
+        self.cache[index] = image
+        if len(self.cache) > self.capacity:
+            self.cache.popitem(last=False)
+        return image
+
+    def to(self, *args, **kwargs):
+        # Preserve offload_video_to_cpu when native container helpers call to().
+        return self
+
+
+@contextmanager
+def _bounded_sam31_frames(folder):
+    """Temporarily select a bounded provider for this prepared resource only.
+
+    The native loader has no custom-provider argument. Serialize this tiny
+    session-initialization hook, filter by the exact folder and restore it even
+    after failure. No native source files or permanent globals are modified.
+    """
+    from sam3.model import io_utils
+    folder = Path(folder).resolve()
+    with _FRAME_LOADER_LOCK:
+        original = io_utils.load_video_frames_from_image_folder
+        def load(image_folder, image_size, offload_video_to_cpu, img_mean, img_std, async_loading_frames):
+            if Path(image_folder).resolve() != folder:
+                return original(image_folder, image_size, offload_video_to_cpu, img_mean, img_std, async_loading_frames)
+            if not offload_video_to_cpu:
+                raise ValueError('Bounded SAM3.1 frame loading requires CPU video offload')
+            paths = sorted((str(path) for path in folder.iterdir()
+                            if path.suffix.lower() in io_utils.IMAGE_EXTS), key=lambda path: int(Path(path).stem))
+            if not paths:
+                raise ValueError('No prepared JPEG frames found')
+            images = BoundedImageFrameLoader(paths, image_size, img_mean, img_std, io_utils)
+            return images, images.video_height, images.video_width
+        io_utils.load_video_frames_from_image_folder = load
+        try:
+            yield
+        finally:
+            io_utils.load_video_frames_from_image_folder = original
 
 
 @dataclass
@@ -46,6 +149,17 @@ class MaskResult:
     masks: dict[int, np.ndarray]
     scores: dict[int, float | None] = field(default_factory=dict)
     candidates: list[MaskCandidate] = field(default_factory=list)
+
+
+def _respect_object_starts(result, starts, direction):
+    """Forward tracking never invents an object's identity before its annotation."""
+    if direction != 'forward' or not starts:
+        return result
+    allowed = {identity for identity, first in starts.items() if result.frame_index >= first}
+    return MaskResult(result.frame_index,
+                      {key: mask for key, mask in result.masks.items() if key in allowed},
+                      {key: score for key, score in result.scores.items() if key in allowed},
+                      [item for item in result.candidates if item.object_id in allowed])
 
 
 def _cancel(cancel):
@@ -185,6 +299,22 @@ def _configure_state_factory(model, state_device):
     model.init_state = init_state
 
 
+def _handoff_prompt(mask, identity):
+    """Deterministic interior clicks for up to three mask components."""
+    import cv2
+    binary = np.asarray(mask, np.uint8)
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(binary)
+    if count <= 1:
+        raise ValueError("Cannot reseed an empty handoff mask")
+    distance = cv2.distanceTransform(np.pad(binary, 1), cv2.DIST_L2, 5)[1:-1, 1:-1]
+    points = []
+    for component in np.argsort(-stats[1:, cv2.CC_STAT_AREA])[:3]+1:
+        y, x = np.unravel_index(np.where(labels == component, distance, -1).argmax(), mask.shape)
+        points.append([float(x), float(y)])
+    return {"object_id": identity, "points_xy": np.asarray(points, np.float32),
+            "point_labels": np.ones(len(points), np.int32)}
+
+
 class Backend:
     """One reusable native model; serialize preview/track calls per instance.
 
@@ -195,13 +325,13 @@ class Backend:
     """
     def __init__(self, name="sam21", checkpoint=None, *, device="cuda", precision=None,
                  model_config=None, sam21_config=SAM21_CONFIG, state_device=None,
-                 ram_reserve_gb=2., vram_reserve_gb=1.):
+                 ram_reserve_gb=4., vram_reserve_gb=2., temporal_window_frames=None, handoff_min_iou=.5):
         if name not in NAMES:
             raise ValueError(f"unknown SAM backend {name!r}; choose {NAMES}")
         if device != "cpu" and not str(device).startswith("cuda"):
             raise ValueError("SAM device must be cpu or cuda")
         if state_device is None:
-            state_device = "cpu" if name=="sam31" or device=="cpu" else "cuda"
+            state_device = "cpu" if device=="cpu" else "cuda"
         if state_device not in ("cpu","cuda") or (device=="cpu" and state_device!="cpu"):
             raise ValueError("state_device must be cpu or cuda; CPU model requires CPU state")
         precision = precision or ("float32" if device == "cpu" else "bfloat16")
@@ -215,6 +345,17 @@ class Backend:
             raise ValueError("SAM2.1 model_config must be a nonempty configuration name")
         self.name, self.device, self.precision = name, device, precision
         self.state_device = state_device
+        if temporal_window_frames is None:
+            temporal_window_frames = SAM31_TEMPORAL_WINDOW if name == "sam31" else 0
+        temporal_window_frames = _integer(temporal_window_frames, "temporal_window_frames")
+        if temporal_window_frames == 1:
+            raise ValueError("temporal_window_frames must be zero (full history) or at least two")
+        if name != "sam31" and temporal_window_frames:
+            raise ValueError("temporal windows currently apply to SAM3.1 only")
+        if isinstance(handoff_min_iou, bool) or not isinstance(handoff_min_iou, (float, int)) or not math.isfinite(handoff_min_iou) or not 0 < handoff_min_iou <= 1:
+            raise ValueError("handoff_min_iou must be finite and in (0, 1]")
+        self.temporal_window_frames, self.handoff_min_iou = temporal_window_frames, float(handoff_min_iou)
+        self.last_tracking = {}
         self.memory = MemoryGuard(ram_reserve_gb=ram_reserve_gb, vram_reserve_gb=vram_reserve_gb)
         self.checkpoint = Path(checkpoint or DEFAULT_CHECKPOINTS[name]).resolve()
         self.sam21_config = model_config or sam21_config
@@ -222,7 +363,7 @@ class Backend:
         self._predictor = self._image_predictor = self._torch = None
         self._checkpoint_stat = self._provenance = None
         self._loaded_source_identity = None
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self.load_count = 0
 
     @property
@@ -232,7 +373,10 @@ class Backend:
                 "multimask_candidates": self.name == "sam21",
                 "supported_precisions": ["bfloat16"] if self.name=="sam31" else ["bfloat16","float16","float32"],
                 "coordinate_space": "displayed native pixels XY/XYWH",
-                "video_memory": "all prepared frames may remain in CPU RAM"}
+                "video_memory": (f"bounded {SAM31_FRAME_CACHE}-frame CPU JPEG cache; "
+                                 + (f"{self.temporal_window_frames}-frame sessions with checked mask-to-click reseeding"
+                                    if self.temporal_window_frames else "full native temporal history")
+                                 if self.name == 'sam31' else "all prepared frames may remain in CPU RAM")}
 
     @property
     def supports(self):
@@ -314,13 +458,13 @@ class Backend:
         if not self._lock.acquire(blocking=False):
             raise RuntimeError("SAM backend is already processing; wait for it to finish")
         try:
-            yield
+            with model_lease(self):
+                yield
         except BaseException as error:
             if isinstance(error, MemoryLimitError) or is_allocation_error(error, self._torch):
                 message = str(error) if isinstance(error, MemoryLimitError) else (
                     "Native SAM ran out of memory despite admission checks. Use --objects-per-pass 1; "
-                    "for GPU pressure choose --state-device cpu, for RAM pressure choose --state-device cuda "
-                    "or free host memory. Model/session memory was released; saved references and completed results are retained.")
+                    "use --state-device cpu and shorter --temporal-window-frames or free host memory. Model/session memory was released; saved references and completed results are retained.")
                 traceback.clear_frames(error.__traceback__)
                 error.__traceback__ = None
                 self._drop_model()
@@ -334,10 +478,13 @@ class Backend:
                                  required_ram=required_ram, required_vram=required_vram)
 
     def preflight(self, frame_count):
-        """Reject an impossible preload before preparing JPEGs or loading weights."""
+        """Budget resident frame storage before preparing JPEGs/loading weights."""
         frame_count = _integer(frame_count, "frame_count", 1)
-        # Pinned JPEG loader: float16 [T,3,1008,1008]. History/peaks are additional.
-        required = frame_count*3*1008*1008*2 if self.name == "sam31" else 0
+        session_frames = min(frame_count, self.temporal_window_frames) if self.temporal_window_frames else frame_count
+        required = self._frame_ram(session_frames)
+        history = session_frames * SAM31_HISTORY_BYTES_PER_FRAME if self.name == "sam31" else 0
+        if self.state_device == "cpu":
+            required += history
         with self._operation():
             # Query the driver before expensive JPEG preparation; this imports
             # Torch, never model code or weights.
@@ -348,6 +495,17 @@ class Backend:
                     raise RuntimeError("CUDA is unavailable; use the installed SAM runtime on the GPU machine")
             model_budget = self.checkpoint.stat().st_size if not self.loaded else 0
             return self._check_memory("frame/model admission", required_ram=required, required_vram=model_budget)
+
+    def _frame_ram(self, frame_count):
+        # Native half-precision RGB cache plus conservative float32 decode/
+        # normalization working frames. Complete temporal history is guarded
+        # separately before each native tracking step; it is never truncated.
+        if self.name == 'sam31':
+            return (min(frame_count, SAM31_FRAME_CACHE)*2 + 2*4)*3*1008*1008
+        # SAM2.1 eagerly retains the complete float32 RGB image stack even
+        # with CPU video offload. Allow two extra decode/normalization frames.
+        size = _integer(getattr(self._predictor, "image_size", 1024), "SAM2.1 image_size", 1)
+        return (frame_count+2)*3*size*size*4
 
     def _load(self, cancel=None, progress=None):
         _cancel(cancel)
@@ -433,7 +591,14 @@ class Backend:
             self._provenance = stat, {"backend": self.name, "checkpoint": self.checkpoint.name,
                 "checkpoint_sha256": digest.hexdigest(), "checkpoint_bytes": stat[0],
                 "device": self.device, "precision": self.precision,
-                "state_device": self.state_device, "state_policy": "native offload without trimming or deleting history",
+                "state_device": self.state_device, "state_policy": "native history intact within each explicitly bounded session",
+                "temporal_window_frames": self.temporal_window_frames, "temporal_overlap_frames": 1 if self.temporal_window_frames else 0,
+                "handoff_policy": "last observed mask to instance clicks; checked shared-frame IoU; fresh native history" if self.temporal_window_frames else "none; complete native history",
+                "handoff_min_iou": self.handoff_min_iou,
+                "history_admission_bytes_per_frame": SAM31_HISTORY_BYTES_PER_FRAME if self.name == "sam31" and self.state_device == "cpu" else None,
+                "history_admission_policy": "CPU: planning margin; CUDA: measured free-memory guard before each native advance",
+                "frame_storage": (f"{SAM31_FRAME_CACHE}-frame CPU JPEG LRU; full source interval"
+                                  if self.name == 'sam31' else 'native CPU frame storage'),
                 "model_config": self.sam21_config if self.name == "sam21" else "sam3.1_multiplex",
                 "use_fa3": False if self.name == "sam31" else None, "compile": False,
                 "seed_policy": "exact supplied SAM2 mask at reference; other frames native predictions" if self.name == "sam21" else "native prompt inference; binary mask injection unsupported"}
@@ -549,6 +714,113 @@ class Backend:
             return result
 
     def track(self, resource_path, reference_frame, prompt, max_frames=None, direction="forward", *, cancel=None, progress=None):
+        """Track with explicit bounded sessions; never silently trim native history."""
+        self.last_tracking = {"window_frames": self.temporal_window_frames,
+                              "overlap_frames": 1 if self.temporal_window_frames else 0,
+                              "sessions": [], "handoffs": [], "terminations": []}
+        folder, count, shape = _prepared_directory(resource_path)
+        if self.name != "sam31" or not self.temporal_window_frames or count <= self.temporal_window_frames:
+            yield from self._track_native(folder, reference_frame, prompt, max_frames, direction,
+                                          cancel=cancel, progress=progress)
+            return
+        reference_frame = _integer(reference_frame, "reference_frame")
+        if reference_frame >= count or direction not in ("forward", "both"):
+            raise ValueError("Invalid reference frame or propagation direction")
+        if max_frames is not None:
+            max_frames = _integer(max_frames, "max_frames", 1)
+        items = list(prompt) if isinstance(prompt, (list, tuple)) else [prompt]
+        if len(items) != 1:
+            raise ValueError("Bounded SAM3.1 temporal sessions require --objects-per-pass 1")
+        item = dict(items[0])
+        seed = _integer(item.pop("frame_index", reference_frame), "prompt frame_index")
+        if seed >= count:
+            raise ValueError("Object reference lies outside the prepared JPEG window")
+        item = validate_prompt(item, shape, "sam31")
+        if "points_xy" not in item:
+            raise ValueError("Long SAM3.1 tracking requires an instance-click or saved-mask reference; preview and save selected masks first")
+        # One lease spans all windows, including native session finalizers.
+        with self._operation():
+            emitted = set()
+            if direction == "forward":
+                for index in range(seed):
+                    _cancel(cancel)
+                    emitted.add(index)
+                    yield MaskResult(index, {}, {})
+                    if max_frames is not None and len(emitted) >= max_frames:
+                        return
+            for reverse in ([False, True] if direction == "both" and seed > 0 else [False]):
+                for result in self._window_direction(folder, count, shape, seed, item, reverse, cancel, progress):
+                    if result.frame_index in emitted:
+                        continue
+                    emitted.add(result.frame_index)
+                    yield result
+                    if max_frames is not None and len(emitted) >= max_frames:
+                        return
+
+    def _window_direction(self, folder, count, shape, seed, original, reverse, cancel, progress):
+        paths = sorted((p for p in folder.iterdir() if p.suffix.lower() in (".jpg", ".jpeg")), key=lambda p: int(p.stem))
+        anchor, prompt, previous = seed, original, None
+        identity = original["object_id"]
+        while True:
+            _cancel(cancel)
+            first = max(0, anchor-self.temporal_window_frames+1) if reverse else anchor
+            last = anchor+1 if reverse else min(count, anchor+self.temporal_window_frames)
+            self.last_tracking["sessions"].append({"source_interval": [first, last], "seed_frame": anchor,
+                                                    "direction": "backward" if reverse else "forward"})
+            boundary = None
+            # Reuse already prepared JPEGs. Each native session sees consecutive
+            # local names; no extra decode/recompression or model reload.
+            with tempfile.TemporaryDirectory(prefix="sam-window-") as directory:
+                resource = Path(directory)
+                for local, path in enumerate(paths[first:last]):
+                    (resource/f"{local:06d}.jpg").symlink_to(path)
+                stream = self._track_native(resource, anchor-first, prompt, direction="both" if reverse else "forward",
+                                            cancel=cancel, progress=progress)
+                with closing(stream):
+                    for result in stream:
+                        index = result.frame_index+first
+                        result.frame_index = index
+                        if previous is not None and index == anchor:
+                            mask = result.masks.get(identity, np.zeros(shape, bool))
+                            union = np.count_nonzero(previous | mask)
+                            iou = float(np.count_nonzero(previous & mask)/union) if union else 0.
+                            seam = self.last_tracking["handoffs"][-1]
+                            seam["observed_seed_iou"] = iou
+                            if iou < self.handoff_min_iou:
+                                raise RuntimeError(f"SAM3.1 window handoff failed at frame {anchor}: IoU {iou:.3f} < {self.handoff_min_iou:g}; previous export retained")
+                            continue  # Keep the previous session's observed boundary output.
+                        boundary = result
+                        yield result
+            # Session locals must not retain a native tensor/generator into the
+            # next window; result masks are detached CPU arrays.
+            stream = None
+            gc.collect()
+            endpoint = first if reverse else last-1
+            if endpoint == (0 if reverse else count-1):
+                return
+            if boundary is None or boundary.frame_index != endpoint:
+                raise RuntimeError("Native SAM3.1 session did not reach its window boundary")
+            previous = boundary.masks.get(identity)
+            if previous is None or not previous.any():
+                start, stop = (0, endpoint) if reverse else (endpoint+1, count)
+                self.last_tracking["terminations"].append({"object_id": identity, "last_observed_frame": endpoint,
+                    "untracked_interval": [start, stop], "reason": "empty_handoff_mask",
+                    "tail_policy": "empty invalid placeholders; absence and identity are unverified"})
+                for index in range(stop-1, start-1, -1) if reverse else range(start, stop):
+                    _cancel(cancel)
+                    yield MaskResult(index, {}, {})
+                return
+            previous = previous.copy()
+            prompt = _handoff_prompt(previous, identity)
+            self.last_tracking["handoffs"].append({"object_id": identity, "frame_index": endpoint,
+                "mask_sha256": hashlib.sha256(previous.tobytes()).hexdigest(),
+                "mask_shape": list(previous.shape), "mask_dtype": "bool",
+                "points_xy": prompt["points_xy"].tolist(), "point_labels": prompt["point_labels"].tolist(),
+                "minimum_seed_iou": self.handoff_min_iou, "direction": "backward" if reverse else "forward",
+                "policy": "mask-derived instance clicks; fresh temporal history; not exact-mask injection"})
+            anchor = endpoint
+
+    def _track_native(self, resource_path, reference_frame, prompt, max_frames=None, direction="forward", *, cancel=None, progress=None):
         folder,count,shape = _prepared_directory(resource_path)
         reference_frame = _integer(reference_frame,"reference_frame")
         if reference_frame >= count:
@@ -574,10 +846,11 @@ class Backend:
                 raise ValueError("Joint references require distinct object IDs")
         else:
             prompt = validate_prompt(prompt,shape,self.name)
+        object_starts = {item['object_id']: index for index, item in seeds}
         self.preflight(count)
         with self._operation():
             self._load(cancel,progress)
-            self._check_memory("native frame loading", required_ram=count*3*1008*1008*2 if self.name == "sam31" else 0)
+            self._check_memory("native frame loading", required_ram=self._frame_ram(count))
             state = session = stream = None
             emitted = set()
             _progress(progress,"loading_frames",backend=self.name,total=count)
@@ -601,7 +874,8 @@ class Backend:
                             seed = self._predictor.add_new_points_or_box(state,frame_idx=reference_frame,obj_id=prompt["object_id"],**options)
                         first = self._sam21_result(*seed,shape,prompt)
                     else:
-                        session = self._predictor.handle_request({"type":"start_session","resource_path":str(folder),"offload_video_to_cpu":True})["session_id"]
+                        with _bounded_sam31_frames(folder):
+                            session = self._predictor.handle_request({"type":"start_session","resource_path":str(folder),"offload_video_to_cpu":True})["session_id"]
                         _cancel(cancel)
                         if multiple:
                             for index, item in seeds:
@@ -646,6 +920,7 @@ class Backend:
                                     result = self._sam21_result(index,ids,logits,shape,prompt if index==reference_frame else {})
                                 else:
                                     result = self._sam31_result(response,shape)
+                                result = _respect_object_starts(result, object_starts, direction)
                                 if result.frame_index >= count:
                                     raise ValueError("native frame ID lies outside the prepared JPEG window")
                                 if result.frame_index in emitted:
@@ -662,10 +937,17 @@ class Backend:
                                 stream.close()
                             stream = None
             finally:
-                if state is not None:
-                    self._predictor.reset_state(state)
-                if session is not None:
-                    self._predictor.handle_request({"type":"close_session","session_id":session})
+                try:
+                    if state is not None:
+                        self._predictor.reset_state(state)
+                    if session is not None:
+                        self._predictor.handle_request({"type":"close_session","session_id":session})
+                finally:
+                    # _guarded_stream and loop locals can otherwise retain the
+                    # last CUDA response even after closing native session state.
+                    state = session = stream = None
+                    response = seed = first = result = None
+
 
     def _guarded_stream(self, stream):
         while True:
@@ -676,14 +958,21 @@ class Backend:
                 return
             yield response
 
-    def _drop_model(self):
+    def _release_gpu_model(self):
+        """Idempotent lifecycle eviction; cached wrappers reload on next use."""
         torch = self._torch
         self._image_predictor = self._predictor = self._torch = None
         self._checkpoint_stat = self._loaded_source_identity = None
         gc.collect()
-        if torch is not None and hasattr(torch.cuda, "empty_cache"):
-            torch.cuda.empty_cache()
+
+    def _drop_model(self):
+        release_model(self)
 
     def close(self):
-        with self._operation():
+        # Closing an idle SAM wrapper must not evict a different active model.
+        if not self._lock.acquire(blocking=False):
+            raise RuntimeError("SAM backend is already processing; wait for it to finish")
+        try:
             self._drop_model()
+        finally:
+            self._lock.release()

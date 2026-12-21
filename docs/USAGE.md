@@ -1,17 +1,43 @@
 # Annotation and correction
 
+## First session
+
+Launch `video-annotate` from your workspace, or use `video-annotate --choose-workspace`.
+The library searches `data/videos/` recursively. Use `--source-dir` for a subset.
+Press **F1** for the [quick guide](../src/video_annotation/guides/QUICK_START.md).
+**Settings → Model parameters and motion** includes hover explanations.
+
+- **References** filters the visible list by feature type. Place a patch,
+  landmark or rectangle at its own starting frame. **Save references**
+  saves all types and frames for this video together.
+- **Track** runs the current video, an explicit queue or all videos.
+  **By feature type** uses KLT-template for planar patches, TAPNext++ for
+  physical points and OSTrack for boxes by default. Select a SAM version
+  for segmentation. Saved tracker preferences apply in automatic mode.
+  Select one model to override them. Only checked and ready types run.
+- **Start tracking** checks the selected destinations before starting.
+  An empty directory needs no confirmation. If a prediction exists,
+  **No** cancels the run. Replacement can make existing manual edits
+  incompatible. The CLI requires explicit `--force` to replace predictions.
+- **Review** opens saved predictions or compatible corrections for the selected
+  model. **Original** opens the model output. **Reload** returns to the
+  selected correction when available. In **Single track**, enable
+  **Auto-advance** and choose a frame count. Switch to **All in type** to see
+  neighboring tracks. In box review drag to move, or enable **Draw / resize**
+  to replace the rectangle. **Ctrl+Z** undoes and **Ctrl+S** saves.
+
 ## Compare saved tracks
 
-Open **Batch render**, select one or more videos, then select the versions to compare and click **Render selected**. **Has physical corrections** narrows the library to reviewed videos. **Select queued** reuses the video library queue. Select **Original predictions** alone to render model output for any selected videos.
+Open **Render**, select one or more videos, then select the versions to compare and click **Render selected**. When there are only automatic box edits, the extra versions are labeled **Filtered boxes**. **Has saved corrections** narrows the library to reviewed videos. **Select queued** reuses the video library queue. Select **Original predictions** alone to render model output for any selected videos.
 
-Each MP4 includes the available planar patches, physical points and object boxes. An accepted physical correction replaces that point's saved prediction for the selected version. The comparison page lists category counts for each version and has a **Play together** control. Review drafts and retimed corrections without a matching original pass are excluded.
+Each MP4 includes the available planar patches, physical points and object boxes. The default `latest_corrections/interpolated` and `latest_corrections/smoothed` views select compatible saved edits per track, including manual OSTrack box edits and deletions. Unreviewed boxes end before their first center acceleration above 60 pixels/source-frame². The smoothed view also smooths box position and size while preserving manual anchors and visibility gaps. Each full corrected view saves the displayed source-frame boxes under `data/pseudo-ground-truths/point_tracks/<video>/latest_corrections/<version>/boxes.csv`. The comparison page lists category counts for each version and has a **Play together** control. Review drafts and retimed corrections without a matching original pass are excluded.
 
 From the workspace root:
 
 ```bash
-# List saved comparison versions, then render every video with a verified physical correction.
+# List saved comparison versions, then render the combined versions for videos with saved corrections.
 video-annotate compare --list
-video-annotate compare
+video-annotate compare --source-time --fps 120 --crf 24 --preset veryfast
 
 # Render just the original for selected videos. Repeat --version to compare named saves.
 video-annotate compare --video data/videos/rgb/my_collection/a.mp4 \
@@ -19,15 +45,24 @@ video-annotate compare --video data/videos/rgb/my_collection/a.mp4 \
 ```
 
 Comparison overlays default to source resolution, 120 FPS and H.264 CRF 18 with the ultrafast preset and fast decoding. FFmpeg needs the libass filter and the libx264 encoder for these exports. Open `outputs/videos/point_tracks/comparisons/index.html` for playback. Rerunning reuses matching finished encodes.
+The default keeps one output frame per source frame. For real-time comparisons, use
+`video-annotate compare --source-time --fps 120`. This takes frames 0, 2, 4, … from
+a 240 FPS acquisition and uses the labels saved on those exact frames. It reads
+the Android capture FPS, then a matching `video_metadata.json` FPS, then stream
+presentation timestamps. The MP4 sidecar records the clock and sample counts.
 
-Launch `video-annotate annotate --source-dir <workspace>/data/videos/rgb/<collection>`.
-The folder is searched recursively. Use `--workspace <workspace>` when launching
-outside its root. Use **Annotate** for point and object references, **Review** for corrections and pose refinement, and **Settings** for tracker and overlay options.
+
+Use **Jump guard…** in point or box review to save an independent acceleration-
+cutoff proposal. The controls open in a small dialog and do not alter inputs.
+[Units, commands and the optional native OSTrack guard](JUMP_GUARD.md).
+
+For mask/box-prompted OSTrack, one-file exports and object box correction, see
+[OSTrack](OSTRACK.md).
 
 ## Points and patches
 
 The current [combined preset](examples/klt_combined.json) adds acceleration
-prediction for all eight homography components. In **KLT Settings**, use
+prediction for all eight homography components. In **Settings → Model parameters and motion**, use
 **Step limit multiplier** and **Total limit multiplier** to scale the base
 limits (default step: scale 1/1.2–1.2, rotation ±5°). Ratios scale exponentially;
 angles/distances scale linearly. A 0.99 masked-NCC prediction can skip LK and
@@ -36,10 +71,8 @@ The default motion penalty is soft and capped at 0.03 NCC; no-motion bonus is
 0.01. See the [parameter guide](../src/video_annotation/guides/KLT_PARAMETERS.md).
 
 Click to add points, select one or several list rows to remove them or change
-their radii, and save references with **Save points** or **Save & next**. Source
-coordinates follow the displayed video orientation. Point labels use consecutive
-IDs starting at zero in list order. Undo/cancel reuses the removed ID; deleting
-a point compacts the remaining labels before saving. Thin circles show intended
+their radii, and save references with **Save references** or **Save & next**. Source
+coordinates follow the displayed video orientation. New references start at ID zero. Existing sparse IDs survive editing. Thin circles show intended
 patch support. Main point and mask views support wheel or +/− zoom, middle-drag
 or Shift-left-drag pan, and **Fit** / F to reset. Click the image before using
 keyboard shortcuts. Saved coordinates/radii remain source pixels.
@@ -124,7 +157,8 @@ GUI or CLI. For plain options on the CLI, prefer `--tracker-options`.
 See the [parameter guide](../src/video_annotation/guides/KLT_PARAMETERS.md) and
 [portable combined options](examples/klt_combined.json) (`--tracker-options`).
 
-Lost points disappear and trails clear. Native reacquisition is accepted within
+Lost points disappear and trails clear. TAPNext++ keeps native returns by default.
+For tracks using the lifetime filter, reacquisition is accepted within
 `reacquire_seconds` (default 0.5 source-video seconds); later automatic returns
 are suppressed. Zero ends immediately. Correlation-mode KLT template tracking
 attempts bounded recovery during this window only with `recovery_enabled`.
@@ -173,15 +207,15 @@ renumbering. Old overlay videos retain their old labels until rerendered.
 
 ## Review and batch actions
 
-**Review tracks** opens predictions, permits sparse manual labels and interpolates
-positions between them. Tune every N frames (default 30). Choose whether to end
+**Review → Point tracks** opens predictions, permits sparse manual labels and interpolates
+positions between them. Set **Step** to move by N frames (default 16). Choose whether to end
 at the last label or join the next original position. Originals remain preserved;
 the default correction name is `corrected/points.csv`. Explicit visible manual
 anchors can restart a point after a long gap.
 **Show pose** optionally draws the full-H transformed patch circle and arrow;
 edited centers never inherit stale pose geometry.
 
-**Reacquisition grace (seconds)** is directly above the review controls. Apply or
+Find **Reacquisition grace (seconds)** in the correction options. Apply or
 press Enter to refresh the preview; Save also applies a pending value. The same
 setting appears in tracking Settings and is stored in saved session/track metadata.
 Manual correction applies the rule **after** interpolation, joining and tail
@@ -189,7 +223,7 @@ choices. Its CSV ends at the final accepted visible frame, without a grace-perio
 frozen tail. Invisible/ended markers and their trails are hidden in review;
 you can still select their IDs and click to place a new visible manual anchor.
 
-Both **Review tracks** and **Review masks** support wheel/+/- zoom, middle-drag
+Both **Review → Point tracks** and **Review → Object tracks → Masks / SAM** support wheel/+/- zoom, middle-drag
 or Shift-left-drag pan, and **Fit** / F. Zoom changes display only; dragging a
 point still records native source pixels. The mask brush editor receives the
 full frame and has its own zoom controls.
@@ -199,10 +233,9 @@ Ctrl+Z undoes. In the anchor list, Up/Down selects labels; Ctrl/Shift enables
 multiple selection. Delete/Backspace deletes selected labels and selects the
 nearest survivor. Visibility buttons apply to selected point anchors together.
 
-**Track all**, **Render all** and **Track + render all** use the current queue and
-settings. Render all prefers the selected correction name, then legacy
-`manual/points.csv`, then original predictions for the selected tracker/model.
-Rendering old CSVs applies the disappearance rule without rewriting those CSVs.
+Use **Track → Queue** for a batch of saved references and **Render → Select queued**
+to choose versions for the same videos. [OSTrack box workflow](OSTRACK.md)
+
 **Render settings** controls compression, FPS, dimensions, frame limit and trails.
 Preview FPS never changes source time or tracking.
 
@@ -255,11 +288,10 @@ starting a batch; Cancel stops safely and preserves completed work.
 
 **Memory / limits…** exposes history device (`cpu`/`cuda`), objects per pass
 (`auto`, a positive limit, or `0` for all), RAM/VRAM free-memory safety margins
-in GiB, and maximum frames (blank for the full video). SAM3.1 defaults to CPU
-history, automatic object passes and 2/1 GiB free RAM/VRAM margins. These are
-best-effort admission/run guards, not hard allocation caps. Full temporal history
-is preserved. Smaller object passes reduce simultaneous histories; CPU history
-uses RAM to save VRAM. Embedded SAM overlays follow the Render settings tab's
+in GiB, and maximum frames (blank for the full video). SAM3.1 defaults to one object per pass,
+CUDA history on GPU and windows of up to 1,024 frames. Use shorter windows
+or CPU history to reduce VRAM needs. Window boundaries can affect results.
+Embedded SAM overlays follow the Render settings tab's
 FPS and width. Standalone `video-mask annotate` uses its CLI overlay settings.
 
 For several objects on one frame, select **Clicks**, click foreground points for
@@ -288,9 +320,7 @@ The previewed mask is saved along with prompts. SAM2.1 supports exact-mask
 initialization; SAM3.1 multiplex uses clicks, text or a box, and does not accept
 exact binary-mask injection. Manual drawing and correction do not require SAM.
 
-SAM3.1 defaults to CPU history, guarded RAM/VRAM admission and automatic object
-passes. It preserves native temporal memories rather than silently resetting
-chunks. Cleanup defaults to 8 source pixels and preserves `raw_masks/`;
+Cleanup defaults to 8 source pixels and preserves `raw_masks/`;
 `--no-cleanup` disables it. Existing prediction reuse plus overlay refresh:
 
 ```bash
@@ -298,7 +328,7 @@ video-mask process --source-dir data/videos/rgb/my_collection --tracker sam31 \
   --overlay --skip-existing --rerender-overlays --overlay-fps 120
 ```
 
-**Review masks** edits sparse mask anchors with the same brush tools and exports
+**Review → Object tracks → Masks / SAM** edits sparse mask anchors with the same brush tools and exports
 a separate corrected native mask track. Signed-distance interpolation between
 anchors is an approximate shape interpolation; use finer labels for fast motion,
 topology changes or occlusion. **Only edited frames** disables interpolation.

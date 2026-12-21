@@ -5,12 +5,13 @@ import json
 import math
 import os
 from pathlib import Path
+import tempfile
 
 import numpy as np
 
 from .track_pose import flag, WARP_FIELDS
 
-FIELDS = ("raw_x", "raw_y", "center_smoothed")
+FIELDS = ("raw_x", "raw_y", "center_smoothed", "qa_unsmoothed_x", "qa_unsmoothed_y")
 
 
 def validate_window(seconds):
@@ -26,7 +27,7 @@ def validate_window(seconds):
     return float(seconds)
 
 
-def smooth_rows(rows, metadata, seconds):
+def smooth_rows(rows, metadata, seconds, *, window_frames=None, max_shift_px=None):
     """Degree-2 SG within contiguous visible runs; never fill or extend a track.
 
     Raw position columns retain the measurements. Translating the whole H keeps
@@ -34,16 +35,25 @@ def smooth_rows(rows, metadata, seconds):
     the raw measurement, not a newly fitted smoothed pose.
     """
     seconds = validate_window(seconds)
-    if not seconds:
+    if not seconds and window_frames is None:
         return 0
+    if window_frames is not None and (isinstance(window_frames, bool) or not isinstance(window_frames, int)
+                                      or window_frames < 5 or window_frames % 2 == 0):
+        raise ValueError('Smoothing window must be an odd integer of at least five source frames')
+    if max_shift_px is not None and (isinstance(max_shift_px, bool) or
+            not np.isfinite(max_shift_px) or max_shift_px <= 0):
+        raise ValueError('Smoothing displacement bound must be positive source pixels')
     from scipy.signal import savgol_filter
 
     fps = float(metadata["source_metadata_fps"])
     if not np.isfinite(fps) or fps <= 0:
         raise ValueError("Smoothing requires positive source FPS")
-    window = max(5, int(round(seconds * fps)) | 1)
+    window = window_frames if window_frames is not None else max(5, int(round(seconds * fps)) | 1)
     size = np.asarray(metadata["source_size_px"], float)
-    anchors = metadata.get("manual_edits", {}).get("anchors", {})
+    manual = metadata.get('manual_edits') or metadata.get('qa_anchor_provenance') or {}
+    anchors = manual.get("anchors", {})
+    corrected = bool(manual)
+    starts = dict(zip(metadata.get('point_ids', []), metadata.get('query_frames', [])))
     grouped = {}
     for row in rows:
         grouped.setdefault(int(row["point_id"]), []).append(row)
@@ -56,9 +66,11 @@ def smooth_rows(rows, metadata, seconds):
             [
                 [
                     float(
+                        (row['qa_unsmoothed_x'] if row.get('qa_unsmoothed_x') not in ('', None) else row['x']) if corrected else
                         row["raw_x"] if row.get("raw_x") not in ("", None) else row["x"]
                     ),
                     float(
+                        (row['qa_unsmoothed_y'] if row.get('qa_unsmoothed_y') not in ('', None) else row['y']) if corrected else
                         row["raw_y"] if row.get("raw_y") not in ("", None) else row["y"]
                     ),
                 ]
@@ -73,25 +85,39 @@ def smooth_rows(rows, metadata, seconds):
             np.r_[True, (np.diff(frames) != 1) | ~valid[1:] | ~valid[:-1], True]
         )
         positions = raw.copy()
+        pinned = {int(starts.get(identity, metadata["query_frame"]))}
+        pinned.update(int(row["frame"]) for row in anchors.get(str(identity), []))
         for start, stop in zip(cuts[:-1], cuts[1:]):
             count = stop - start
             if count < 5 or not valid[start:stop].all():
                 continue
-            width = min(window, count if count % 2 else count - 1)
-            positions[start:stop] = savgol_filter(
-                raw[start:stop], width, 2, axis=0, mode="interp"
-            )
-        pinned = {int(metadata["query_frame"])}
-        pinned.update(int(row["frame"]) for row in anchors.get(str(identity), []))
+            if corrected:
+                # Manual labels and visible-run boundaries are fixed segment ends.
+                pinned.update((int(frames[start]), int(frames[stop-1])))
+                knots = [start, *(i for i in range(start+1, stop-1) if frames[i] in pinned), stop-1]
+                segments = [(a, b+1) for a, b in zip(knots, knots[1:])]
+            else:
+                segments = [(start, stop)]
+            for first, last in segments:
+                length = last-first
+                if length < 5:
+                    continue
+                width = min(window, length if length % 2 else length-1)
+                positions[first:last] = savgol_filter(raw[first:last], width, 2, axis=0, mode='interp')
         for index, row in enumerate(values):
-            row.update(
-                raw_x=float(raw[index, 0]),
-                raw_y=float(raw[index, 1]),
-                center_smoothed=0,
-            )
+            if corrected:
+                row.update(qa_unsmoothed_x=float(raw[index, 0]), qa_unsmoothed_y=float(raw[index, 1]))
+                if row.get('raw_x') in ('', None): row['raw_x'] = float(raw[index, 0])
+                if row.get('raw_y') in ('', None): row['raw_y'] = float(raw[index, 1])
+            else:
+                row.update(raw_x=float(raw[index, 0]), raw_y=float(raw[index, 1]))
+            row['center_smoothed'] = 0
             if not valid[index] or frames[index] in pinned:
                 continue
             xy = np.clip(positions[index], 0, size - 1)
+            offset = xy-raw[index]
+            if max_shift_px is not None:
+                xy = raw[index]+offset*min(1., max_shift_px/max(np.linalg.norm(offset), 1e-12))
             delta = xy - observed[index]
             filtered = bool(np.linalg.norm(xy - raw[index]) >= 1e-9)
             row["center_smoothed"] = int(filtered)
@@ -121,10 +147,12 @@ def smooth_rows(rows, metadata, seconds):
     metadata["trajectory_smoothing"] = dict(
         method="savitzky_golay",
         polynomial_order=2,
-        window_seconds=seconds,
+        window_seconds=window/fps if window_frames is not None else seconds,
         nominal_window_frames=window,
         changed_centers=changed,
         raw_columns=list(FIELDS[:2]),
+        input_columns=['qa_unsmoothed_x', 'qa_unsmoothed_y'] if corrected else list(FIELDS[:2]),
+        maximum_shift_px=max_shift_px,
         fit_scores_refer_to="raw measurements",
         policy="visible contiguous source-frame runs only; no gap filling; query/manual anchors fixed; full H translated",
     )
@@ -146,7 +174,7 @@ def smooth_csv(path, metadata, seconds):
     return changed
 
 
-def smooth_tracks(tracks, output, *, seconds=0.1):
+def smooth_tracks(tracks, output, *, seconds=0.1, window_frames=None, max_shift_px=None):
     """Save a derivative of existing/corrected tracks, retaining source masks."""
     from .tapnextpp import contained_path, write_json
     from .track_pose import read_point_pose_tracks, write_point_pose_tracks
@@ -158,27 +186,30 @@ def smooth_tracks(tracks, output, *, seconds=0.1):
             "Smoothing output must be a new CSV; original tracks are preserved"
         )
     seconds = validate_window(seconds)
-    if not seconds:
+    if not seconds and window_frames is None:
         raise ValueError("Specify a positive smoothing window")
     data = read_point_pose_tracks(tracks)
     rows = [
         row for frame in data["frames"] for row in data["rows_by_frame"][frame].values()
     ]
-    smooth_rows(rows, data["metadata"], seconds)
-    write_point_pose_tracks(output, data, extra_fields=FIELDS)
-    metadata = json.loads(output.with_suffix(".json").read_text())
-    metadata.update(
-        tracker="smoothed-points",
-        trajectory_smoothing=data["metadata"]["trajectory_smoothing"],
-    )
-    manual = data["metadata"].get("manual_edits")
-    if manual:
-        manual = dict(manual)
-        if manual.get("base_tracks"):
-            manual["base_tracks"] = os.path.relpath(
-                tracks.parent / manual["base_tracks"], output.parent
-            )
-        metadata["manual_edits"] = manual
-    require_no_output_references(metadata)
-    write_json(output.with_suffix(".json"), metadata)
-    return dict(output=str(output), **metadata["trajectory_smoothing"])
+    smooth_rows(rows, data["metadata"], seconds, window_frames=window_frames, max_shift_px=max_shift_px)
+    from .qa_pose import QA_POSE_FIELDS
+    from .track_json import export_tracks_json
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='.qa-smooth-', dir=output.parent) as folder:
+        csv_output = Path(folder)/'points.csv' if output.suffix.lower() == '.json' else output
+        write_point_pose_tracks(csv_output, data, extra_fields=(*FIELDS, *QA_POSE_FIELDS))
+        metadata = json.loads(csv_output.with_suffix('.json').read_text())
+        metadata.update(tracker='smoothed-points', trajectory_smoothing=data['metadata']['trajectory_smoothing'])
+        manual = data['metadata'].get('manual_edits') or data['metadata'].get('qa_anchor_provenance')
+        if manual:
+            # The smoothed file is a new immutable baseline when opened for editing.
+            # Keep anchors as provenance without replaying unsmoothed edits over it.
+            metadata['qa_anchor_provenance'] = {key: value for key, value in manual.items()
+                                               if key in ('anchors', 'tail', 'join_frame',
+                                                          'pose_gap_frames', 'interpolation_gap_frames')}
+        require_no_output_references(metadata)
+        write_json(csv_output.with_suffix('.json'), metadata)
+        if output.suffix.lower() == '.json':
+            export_tracks_json(csv_output, output)
+    return dict(output=str(output), **metadata['trajectory_smoothing'])

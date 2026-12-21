@@ -13,6 +13,16 @@ from video_annotation.rgb_tracking.workflow import Cancelled
 
 
 class PointPatchEditorSmokeTests(unittest.TestCase):
+    def test_memory_patch_has_shared_mask_timeline_contract(self):
+        controller = _PatchController(np.zeros((40, 70, 3), np.uint8), (40, 20), 8, None)
+        self.assertEqual(controller.source, {'width': 70, 'height': 40, 'number_of_frames': 1})
+        self.assertEqual(controller.videos, [])
+        self.assertEqual(controller.saved_rois(), [])
+        self.assertEqual(controller.unsaved_frames, [])
+        controller.load_frame(0)
+        controller.edit({'mask': controller.circle.copy()})
+        self.assertEqual(controller.unsaved_frames, [0])
+
     def test_missing_sam_stays_manual_and_one_brush_handles_both_buttons(self):
         with patch('video_annotation.rgb_tracking.patch_editor.importlib.util.find_spec', return_value=None):
             session = PatchSession()

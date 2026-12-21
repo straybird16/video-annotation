@@ -29,12 +29,25 @@ class OverlaySettingsTests(unittest.TestCase):
         owner.render_variables['pose_alpha'].set('.25')
         owner.render_variables['pose_halo'].set(True)
         owner.render_variables['pose_labels'].set(False)
+        owner.render_variables['category_videos'].set(False)
+        owner.render_variables['source_resolution'].set(False)
+        owner.render_variables['fast_decode'].set(True)
+        owner.render_variables['physical_point_radius'].set('3')
+        owner.render_variables['physical_point_alpha'].set('.45')
+        owner.render_variables['object_line_width'].set('2')
+        owner.render_variables['object_alpha'].set('.8')
         owner.sync_render_settings = Mock()
         value = owner.capture_render_settings()
         self.assertEqual((value['overlay_fps'], value['max_width']), (120., 640))
         self.assertEqual(value['render_options']['pose_alpha'], .25)
         self.assertIs(value['render_options']['pose_halo'], True)
         self.assertIs(value['render_options']['pose_labels'], False)
+        self.assertIs(value['render_options']['category_videos'], False)
+        self.assertIs(value['render_options']['source_resolution'], False)
+        self.assertIs(value['render_options']['fast_decode'], True)
+        self.assertEqual(tuple(value['render_options'][name] for name in
+            ('physical_point_radius', 'physical_point_alpha', 'object_line_width', 'object_alpha')),
+            (3, .45, 2, .8))
         self.assertEqual(owner.max_width, 1280)  # Capturing pending fields does not apply them.
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory)/'overlay.json'
@@ -49,6 +62,11 @@ class OverlaySettingsTests(unittest.TestCase):
         self.assertEqual(owner.max_width, 640)
         self.assertIs(owner.render_options['pose_labels'], False)
         with self.assertRaises(ValueError): normalize_overlay_settings(dict(value, schema_version=2))
+        for name in ('category_videos', 'source_resolution', 'fast_decode'):
+            invalid = deepcopy(value)
+            invalid['render_options'][name] = 'false'
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                normalize_overlay_settings(invalid)
 
 
 class NativeLayoutTests(unittest.TestCase):
@@ -109,7 +127,7 @@ class NativeLayoutTests(unittest.TestCase):
             frames = [owner.annotation_frame, owner.review_frame, owner.pose_frame,
                       owner.sam_frame, owner.mask_review_frame, owner.render_frame]
             self.assertTrue(all(isinstance(frame, ScrollableFrame) for frame in frames))
-            self.assertEqual(tuple(owner.notebook.tabs()), tuple(str(frame) for frame in [*frames, owner.comparison_frame]))
+            self.assertEqual(tuple(owner.notebook.tabs()), tuple(str(frame) for frame in [*frames, owner.comparison_frame, owner.track_frame]))
             self.assertEqual(owner._active_tab, str(owner.annotation_frame))
             self.assertIsNone(owner.review)
             self.assertIsNone(owner.pose_view)

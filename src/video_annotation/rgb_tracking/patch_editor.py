@@ -136,6 +136,14 @@ class _PatchController(MaskController):
         self.prompt = {"object_id": 1, "mask": self.circle.copy() if mask is None else mask.astype(bool).copy()}
         self.busy = self.dirty = self.finished = False
         self.frame, self.roi_id, self.undo_stack = 0, "point", []
+        # Shared mask controls also read timeline/navigation state. This editor
+        # has one in-memory frame and deliberately no source-video queue.
+        self.source = {'width': image.shape[1], 'height': image.shape[0], 'number_of_frames': 1}
+        self.videos, self.index, self.source_root = [], 0, None
+        self._frame_drafts, self.reference_notice = {}, ''
+
+    def saved_rois(self):
+        return []
 
     @property
     def video(self):
@@ -258,6 +266,9 @@ class PointPatchEditor(MaskLabeler):
         window.geometry("1120x860")
         # Retain all prompt tools, text and preview widgets; hide folder actions.
         self.frame_entry.master.pack_forget()
+        self.seek_slider.master.pack_forget()
+        if hasattr(self, 'video_toolbar'):
+            self.video_toolbar.frame.pack_forget()
         side = self.listbox.master
         for widget in side.winfo_children()[:3]:
             widget.pack_forget()
@@ -288,6 +299,7 @@ class PointPatchEditor(MaskLabeler):
         self._button(view, "Center patch", self.center_patch)
         self._button(view, "Fit frame", self.fit_frame)
         self._button(view, "Fit circle to mask", self.fit_mask_circle)
+        self._button(view, "Fit box to mask", self.fit_mask_bbox)
         self.zoom_label = self.ttk.Label(view)
         self.zoom_label.pack(side="left", padx=6)
         self.ttk.Label(view, text="Brush: left adds / right erases · wheel: zoom · middle/Shift-drag: pan").pack(side="left")
@@ -428,6 +440,7 @@ class PointPatchEditor(MaskLabeler):
                 self.canvas.create_oval(px-3, py-3, px+3, py+3, fill="yellow")
         if hasattr(self, "zoom_label"):
             self.zoom_label.configure(text=f"{scale:.2g}×")
+        self.draw_fitted_box()
 
     def change_zoom(self, factor, event=None):
         anchor = self.transform.to_source(event.x, event.y) if event is not None else None

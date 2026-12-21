@@ -38,7 +38,7 @@ def reserve(value, name):
 
 
 class MemoryGuard:
-    def __init__(self, *, ram_reserve_gb=2., vram_reserve_gb=1.):
+    def __init__(self, *, ram_reserve_gb=4., vram_reserve_gb=2.):
         self.ram_reserve_gb = reserve(ram_reserve_gb, "ram_reserve_gb")
         self.vram_reserve_gb = reserve(vram_reserve_gb, "vram_reserve_gb")
         self.last = {}
@@ -47,9 +47,9 @@ class MemoryGuard:
         available = available_ram()
         self.last = {"stage": stage, "ram_available_bytes": available}
         if self.ram_reserve_gb and available is not None and available < required_ram+self.ram_reserve_gb*GIB:
-            need = f"; native frame loading alone needs about {required_ram/GIB:.2f} GiB more" if required_ram else ""
+            need = f"; native admission is budgeted at {required_ram/GIB:.2f} GiB more" if required_ram else ""
             raise MemoryLimitError(f"RAM guard stopped {stage}: {available/GIB:.2f} GiB available{need}; "
-                f"keeping {self.ram_reserve_gb:g} GiB free. Use --objects-per-pass 1 or --state-device cuda, "
+                f"keeping {self.ram_reserve_gb:g} GiB free. Use shorter --temporal-window-frames with --objects-per-pass 1, "
                 "free RAM, or limit a trial with --max-frames. Saved references and completed results are retained.")
         if self.vram_reserve_gb and device != "cpu" and torch is not None:
             cuda = torch.cuda

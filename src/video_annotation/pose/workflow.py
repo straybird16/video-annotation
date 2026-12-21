@@ -18,7 +18,7 @@ from ..common.pose_rendering import circle_geometry, draw_tracks
 from ..common.validation import require_no_output_references
 from ..common.video import H264Writer, probe_video
 from ..rgb_tracking.annotations import source_key
-from ..rgb_tracking.lifecycle import apply_lifecycle
+from ..rgb_tracking.lifecycle import apply_lifecycle, resolve_point_modes, storage_end_frames
 from ..rgb_tracking.render import point_groups
 from ..rgb_tracking.render_options import normalize_render_options
 from ..rgb_tracking.tapnextpp import ROOT, contained_path, video_frames, write_json
@@ -90,7 +90,9 @@ def _consolidate_saved_point_poses(folder,data,selected,*,prefer_existing,method
             if not np.isfinite(query).all() and H is not None:
                 p=np.linalg.solve(H,np.array([float(row['x']),float(row['y']),1.]));query=(p[:2]/p[2]).tolist()
             if not np.isfinite(query).all():query=data['supports'][identity]['pose_query'].tolist()
-            references[str(identity)]=dict(frame=int(row.get('reference_frame') or data['metadata']['query_frame']),query_xy=query)
+            ref_frame=row.get('reference_frame')
+            references[str(identity)]=dict(frame=int(ref_frame if ref_frame not in (None,'') else
+                data['supports'][identity]['pose_reference_frame']),query_xy=query)
             break
     return write_point_pose_tracks(folder/'points.csv',data,pose_rows=poses,references=references,
                                    prefer_existing=prefer_existing,method=method,destination=destination)
@@ -101,7 +103,7 @@ def _render_saved_poses(paths, video, source, start, count, target, fps, max_wid
     """Replay finalized CSVs; used for fresh gap-filled output and cached overlays."""
     target.parent.mkdir(parents=True,exist_ok=True)
     temporary=target.with_name('.'+target.stem+'.'+uuid4().hex+'.mp4')
-    ratio=min(1.,max_width/source['width'])
+    ratio=1. if options['source_resolution'] else min(1.,max_width/source['width'])
     dw,dh=max(1,round(source['width']*ratio)),max(1,round(source['height']*ratio))
     size=dw+dw%2,dh+dh%2
     limit=min(count,options['max_frames'] or count)
@@ -112,7 +114,7 @@ def _render_saved_poses(paths, video, source, start, count, target, fps, max_wid
                      for identity,path in paths.items()}
             pending={identity:next(reader,None) for identity,reader in readers.items()}
             clock=time.perf_counter()
-            writer=H264Writer(temporary,size,fps,crf=options['crf'],preset=options['preset'])
+            writer=H264Writer(temporary,size,fps,crf=options['crf'],preset=options['preset'],fast_decode=options['fast_decode'])
             times['render_seconds']+=time.perf_counter()-clock
             stream=iter(video_frames(video,start,limit,source=source))
             for index in range(limit):
@@ -167,7 +169,7 @@ def render_existing_point_poses(tracks,*,output=None,video=None,fps=None,max_wid
     output=contained_path(output or _overlay_path(tracks,video,'existing'),'outputs')
     if output.suffix.lower()!='.mp4':raise ValueError('Overlay must be a portable .mp4 file')
     output.parent.mkdir(parents=True,exist_ok=True)
-    signature=dict(version=1,renderer_version=4,tracks=file_digest(tracks),metadata=data['metadata'],fps=float(fps),max_width=max_width,
+    signature=dict(version=1,renderer_version=5,tracks=file_digest(tracks),metadata=data['metadata'],fps=float(fps),max_width=max_width,
         render_options=options,gap_seconds=gap_seconds,gap_neighbors=gap_neighbors,point_ids=sorted(ids),max_frames=max_frames)
     sidecar=output.with_suffix('.json');old=json.loads(sidecar.read_text()) if sidecar.is_file() else {}
     reused=bool(not force and output.is_file() and old.get('settings')==signature and old.get('output_bytes')==output.stat().st_size)
@@ -176,9 +178,9 @@ def render_existing_point_poses(tracks,*,output=None,video=None,fps=None,max_wid
     temporary=output.with_name('.'+output.stem+'.'+uuid4().hex+'.mp4');writer=None
     try:
         if not reused:
-            ratio=min(1.,max_width/source['width']);dw,dh=max(1,round(source['width']*ratio)),max(1,round(source['height']*ratio))
+            ratio=1. if options['source_resolution'] else min(1.,max_width/source['width']);dw,dh=max(1,round(source['width']*ratio)),max(1,round(source['height']*ratio))
             size=dw+dw%2,dh+dh%2
-            writer=H264Writer(temporary,size,fps,crf=options['crf'],preset=options['preset'])
+            writer=H264Writer(temporary,size,fps,crf=options['crf'],preset=options['preset'],fast_decode=options['fast_decode'])
             stream=iter(video_frames(video,data['metadata']['query_frame'],count,source=source))
             for index,frame in enumerate(data['frames'][:count]):
                 check_cancel(cancel);clock=time.perf_counter();image=next(stream,None)
@@ -200,7 +202,7 @@ def render_existing_point_poses(tracks,*,output=None,video=None,fps=None,max_wid
         temporary.unlink(missing_ok=True)
 
 
-def refine_point_tracks(tracks, *, output_dir=None, point_ids=None, config=None, radius=None,
+def _refine_point_tracks(tracks, *, output_dir=None, point_ids=None, config=None, radius=None,
                         max_frames=None, overlay=True, overlay_fps=None, max_width=1280,
                         render_options=None, force=False, progress=None, cancel=None,
                         overlay_path=None, opencv_threads=1, gap_seconds=.1, gap_neighbors=2,
@@ -256,9 +258,11 @@ def refine_point_tracks(tracks, *, output_dir=None, point_ids=None, config=None,
     visible &= np.all((xy>=0)&(xy<[source['width'],source['height']]),axis=-1)
     source_grace=metadata.get('track_policy',{}).get('reacquire_seconds',.5)
     visible,policy = apply_lifecycle(frames,selected,xy,visible,source['fps'],
-        source_grace,metadata.get('manual_edits',{}).get('anchors'))
+        source_grace,metadata.get('manual_edits',{}).get('anchors'),
+        start_frames=[metadata.get('query_frames',[start]*len(available))[available.index(i)] for i in selected],
+        point_modes=resolve_point_modes(metadata,selected))
     requested_count = count
-    ends = [end for end in policy['point_end_frames'].values() if end is not None]
+    ends = [end for end in storage_end_frames(policy).values() if end is not None]
     count = max(ends)-start+1 if ends else 0
     frames,xy,visible = frames[:count],xy[:count],visible[:count]
     supports = patch_supports(tracks,metadata,video,source,selected,radius)
@@ -299,7 +303,8 @@ def refine_point_tracks(tracks, *, output_dir=None, point_ids=None, config=None,
     if method=='klt_ransac':
         for key,default in dict(klt_max_points=200,klt_min_distance=4.,klt_window=21).items():
             if method_options[key]!=default:signature_options[key]=method_options[key]
-    if method=='patch_hybrid':signature_options=dict(method_options)
+    if method=='patch_hybrid':
+        signature_options=dict(method_options, patch_engine_revision=8)
     signature = hashlib.sha256(json.dumps(dict(version=7,fill_missing=prefer_existing,source_fps=source['fps'],method=method,method_options=signature_options,gap_seconds=gap_seconds,gap_neighbors=gap_neighbors,tracks=file_digest(tracks),
         metadata=metadata,source=[video.stat().st_size,video.stat().st_mtime_ns],
         point_ids=selected,config=asdict(cfg),frames=count,
@@ -345,7 +350,7 @@ def refine_point_tracks(tracks, *, output_dir=None, point_ids=None, config=None,
             overlay=rendered['overlay'] if rendered else None,method=method,method_options=method_options,timing=timing,
             current_run_timing=timing,timing_source='existing point poses',reused=True,frames=count,
             requested_source_frames=requested_count,point_frames=0,valid_point_rows=valid)
-    overlay_signature = dict(renderer_version=4,input_signature=signature,fps=float(fps),max_width=max_width,render_options=options)
+    overlay_signature = dict(renderer_version=5,input_signature=signature,fps=float(fps),max_width=max_width,render_options=options)
     overlay_sidecar = overlay_target.with_suffix('.json') if overlay_target else None
     overlay_reused = bool(overlay_target and overlay_target.is_file() and overlay_sidecar.is_file() and
         json.loads(overlay_sidecar.read_text()).get('settings')==overlay_signature and
@@ -391,7 +396,7 @@ def refine_point_tracks(tracks, *, output_dir=None, point_ids=None, config=None,
                 writers[i].writeheader()
                 states[i] = dict(estimator=None,reference_frame=None,angle=0.,scale=1.,offset=np.zeros(2),reference_query=None,reference_center=None,H=None,initial_mask=None,model='similarity',search=None,proposal_inverse=None)
             w,h = source['width'],source['height']
-            ratio = min(1.,max_width/w)
+            ratio = 1. if options['source_resolution'] else min(1.,max_width/w)
             dw,dh = max(1,round(w*ratio)),max(1,round(h*ratio))
             size = dw+dw%2,dh+dh%2
             stream = iter(video_frames(video,start,count,source=source))
@@ -652,3 +657,28 @@ def refine_point_tracks(tracks, *, output_dir=None, point_ids=None, config=None,
         finally:
             if temporary_overlay is not None: temporary_overlay.unlink(missing_ok=True)
             cv2.setNumThreads(previous_threads)
+
+
+def refine_point_tracks(tracks, **kwargs):
+    """Refine CSV or unified JSON, retaining JSON as the public result format."""
+    from ..rgb_tracking.track_json import is_track_json, materialize_tracks, export_tracks_json
+    public = contained_path(tracks, 'data')
+    use_json = is_track_json(public)
+    source = materialize_tracks(public)
+    if use_json:
+        method = kwargs.get('method', DEFAULT_METHOD)
+        if kwargs.get('output_dir') is None:
+            kwargs['output_dir'] = public.parent/('refined-'+method)
+        if kwargs.get('overlay') and kwargs.get('overlay_path') is None:
+            metadata = json.loads(source.with_suffix('.json').read_text())
+            video = contained_path(kwargs.get('video') or source.parent/metadata['source_video'], 'data')
+            kwargs['overlay_path'] = _overlay_path(public, video, method)
+    result = _refine_point_tracks(source, **kwargs)
+    if use_json and result.get('tracks'):
+        csv_path = Path(result['tracks'])
+        if csv_path.is_file():
+            output = csv_path.with_name('tracks.json')
+            export_tracks_json(csv_path, output)
+            result['tracks'] = str(output)
+            result['input'] = str(public)
+    return result

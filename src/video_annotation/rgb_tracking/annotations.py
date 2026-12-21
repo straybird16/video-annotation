@@ -329,9 +329,8 @@ class PointController:
             from .regions import load_patch_regions
             radii, masks = load_patch_regions(reference, video, self.default_radius)
             identities = reference['point_ids']
-            # Saved gaps can identify discarded proposals or linked tracks.
-            # Loading/editing them must not silently relabel surviving targets.
-            self._preserve_point_ids = sorted(identities) != list(range(len(identities)))
+            # Even consecutive IDs can identify linked tracks in a hidden view.
+            self._preserve_point_ids = True
             for start, identity, point, radius, mask, label, patch in zip(reference['point_frames'], identities,
                     reference['points_xy'], radii, masks, reference['point_labels'],
                     reference.get('patches',[{} for _ in reference['points_xy']])):
@@ -355,6 +354,15 @@ class PointController:
     def reference_frames(self):
         self._store_frame()
         return sorted(frame for frame, group in self._frame_points.items() if group[0])
+
+    def starts_by_type(self):
+        """List the start frame of each draft reference, grouped by feature."""
+        self._store_frame()
+        starts = {}
+        for frame, group in self._frame_points.items():
+            for label in group[3]:
+                starts.setdefault(label['category'], []).append(frame)
+        return starts
 
     def all_reference(self):
         """Return all per-point queries; changing the displayed frame never discards them."""
@@ -422,6 +430,21 @@ class PointController:
         checked = normalize_point_labels([label] if label is not None else None, 1)[0]
         self.edit([*self.points, point])
         self.point_labels[-1] = checked
+
+    def add_box(self, start, end):
+        """Store one undoable, source-pixel object reference without a mask."""
+        from video_annotation.common.geometry import box_geometry
+        h, w = self.image.shape[:2]
+        corners = np.clip([start, end], [0, 0], [w, h])
+        x, y = corners.min(axis=0)
+        width, height = np.ptp(corners, axis=0)
+        if min(width, height) < 1:
+            return False
+        box = list(map(float, (x, y, width, height)))
+        geometry = box_geometry(box)
+        self.add([geometry['center_x'], geometry['center_y']], label={'category': 'object_center'})
+        self.patches[-1].update(bbox_xywh=box, radius=max(4, int(np.ceil(geometry['circle_radius']))))
+        return True
 
     def remove(self, index):
         self.remove_many([index])

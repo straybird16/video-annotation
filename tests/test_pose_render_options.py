@@ -16,7 +16,7 @@ from video_annotation.rgb_tracking.video_geometry import DISPLAY_COORDINATE_SPAC
 class PoseRenderOptionsTests(unittest.TestCase):
     def test_pose_defaults_leave_generic_render_values_unchanged(self):
         options=normalize_render_options()
-        for key,value in dict(crf=18,preset='fast',max_frames=None,trails=False,trail_length=30,
+        for key,value in dict(crf=18,preset='ultrafast',max_frames=None,trails=False,trail_length=30,
                               pose_line_width=1,pose_alpha=.7,pose_halo=False,
                               pose_labels=True,pose_font_scale=.4).items():
             self.assertEqual(options[key],value)
@@ -79,7 +79,7 @@ class PoseRenderOptionsTests(unittest.TestCase):
             self.assertEqual(pose.read_bytes(),saved)
             self.assertEqual(json.loads(manifest.read_text())['input_signature'],signature)
             sidecar=json.loads(overlay.with_suffix('.json').read_text())
-            self.assertEqual(sidecar['settings']['renderer_version'],4)
+            self.assertEqual(sidecar['settings']['renderer_version'],5)
             self.assertFalse(sidecar['settings']['render_options']['pose_labels'])
 
 

@@ -65,7 +65,7 @@ class VideoToolbar:
             self.frame = ttk.Frame(parent, style='Mast.TFrame')
             self.frame.pack(side='right')
             ttk.Button(self.frame, text='Video library…', command=self.open, style='Nav.TButton').pack(side='left')
-            actions = ttk.Menubutton(self.frame, text='Queue ▾')
+            actions = ttk.Menubutton(self.frame, text='Queue')
             actions.pack(side='left', padx=(3, 0))
             menu = tk.Menu(actions, tearoff=False)
             actions.configure(menu=menu)
@@ -161,9 +161,10 @@ class VideoToolbar:
             term = search.get().casefold()
             visible[:] = [video for video in base if term in str(video).casefold()]
             listing.delete(0, "end")
+            from .tapnextpp import ROOT
             for index, video in enumerate(visible):
                 mark = "✓ " if video in self.selection.queued else "   "
-                listing.insert("end", mark + str(video))
+                listing.insert("end", mark + str(video.relative_to(ROOT) if video.is_relative_to(ROOT) else video))
                 if video in retained or video == self.current():
                     listing.selection_set(index)
             show_thumbnail()

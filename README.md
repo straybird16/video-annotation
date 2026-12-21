@@ -2,7 +2,7 @@
 
 [GitHub](https://github.com/straybird16/video-annotation)
 
-A desktop GUI and batch CLI for point/patch tracking, SAM object-mask tracking,
+A desktop GUI and batch CLI for point/patch tracking, SAM mask and OSTrack box tracking,
 manual correction, point-patch pose refinement and compressed MP4 overlays. Point and object annotations have
 separate views and persistent IDs. KLT and manual drawing run on CPU; SAM2.1,
 SAM3.1 and TAPNext++ load only when requested.
@@ -14,13 +14,32 @@ conda env create -f environment.yml
 conda activate video-annotation
 python -m pip install --no-deps -e .
 
-video-annotate annotate --workspace /path/to/workspace \
-  --source-dir /path/to/workspace/data/videos/rgb/my_collection
+video-annotate
 ```
 
-The named environment can be shared across repositories. On the original
-machine, reuse the prepared `video-annotation` environment instead of creating
-another. See [installation and optional models](docs/INSTALLATION.md).
+Place a video in `./data/videos/` before launching. To open another project,
+run `video-annotate --choose-workspace` and select the folder containing
+`data/videos`. [Installation and optional models](docs/INSTALLATION.md)
+
+## First track
+
+1. In **References**, choose a frame, select **Planar patch** and click
+   a textured spot. Use **3D point** for a landmark or **Object box** to
+   drag a rectangle. Save all types together with **Save references**.
+2. In **Track**, choose **Current video**, check just **Planar patches**
+   and select **Start tracking** for a CPU-only first run. For a batch,
+   add videos to the queue and select the types and models to run.
+   Confirm before replacing existing predictions.
+3. In **Review**, choose **Point tracks** or **Object tracks**. Use
+   **Single track** for optional auto-advance. Save corrections separately.
+4. In **Render**, select videos and versions, then **Render selected**.
+   You can compare originals and saved edits without running a model.
+
+Press **F1** for the [quick guide](src/video_annotation/guides/QUICK_START.md).
+In review, arrows move by the **Step** value and comma or period moves one frame.
+See [box tracking](docs/OSTRACK.md) and [rendering](docs/USAGE.md#compare-saved-tracks).
+
+## Workspace
 
 The workspace is a **data location**, independent of the installed source code.
 It defaults to the current directory. `--workspace` or
@@ -30,7 +49,10 @@ arguments remain relative to the current working directory unless absolute.
 An existing Event workspace works directly; no video or annotation migration is
 required. A standalone workspace needs only its own `data/` folder.
 
-**Compare saved tracks.** Open **Batch render** to select videos and original or corrected track versions. The same workflow is available as `video-annotate compare`. [Comparison guide](docs/USAGE.md#compare-saved-tracks)
+References live under `data/reference/rgb/`, model-generated GT under
+`data/pseudo-ground-truths/point_tracks/` and comparison videos under
+`outputs/videos/point_tracks/comparisons/`. The CLI requires `--force` to
+replace an existing prediction.
 
 ## Common commands
 

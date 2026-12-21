@@ -90,7 +90,13 @@ class KLTPoseExportTests(unittest.TestCase):
             with patch('video_annotation.rgb_tracking.manual_tracks.archive_files'):
                 corrected = edits.save(folder/'corrected/points.csv')
             with Path(corrected).open() as stream:
-                self.assertFalse(set(POSE_COLUMNS) & set(csv.DictReader(stream).fieldnames))
+                corrected_reader = csv.DictReader(stream)
+                self.assertTrue(set(POSE_COLUMNS) <= set(corrected_reader.fieldnames))
+                corrected_rows = list(corrected_reader)
+            first = next(row for row in corrected_rows if row['frame'] == '7')
+            self.assertEqual(first['warp_h00'], rows[0]['warp_h00'])
+            changed = next(row for row in corrected_rows if row['frame'] == '8')
+            self.assertEqual(changed['pose_valid'], '0')
 
 
 if __name__ == '__main__':

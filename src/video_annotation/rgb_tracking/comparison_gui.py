@@ -48,7 +48,7 @@ class ComparisonView(ttk.Frame):
         filters.pack(fill='x', pady=(0, 6))
         ttk.Label(filters, text='Search videos').pack(side='left')
         ttk.Entry(filters, textvariable=self.term, width=16).pack(side='left', fill='x', expand=True, padx=6)
-        ttk.Checkbutton(filters, text='Has physical corrections', variable=self.corrected_only,
+        ttk.Checkbutton(filters, text='Has saved corrections', variable=self.corrected_only,
                         command=self.filter).pack(side='left')
         self.term.trace_add('write', lambda *_: self.filter())
         controls = ttk.Frame(library)
@@ -129,7 +129,9 @@ class ComparisonView(ttk.Frame):
                     if self.closed.is_set():
                         return
                     try:
-                        versions = discover(video, self.workspace)
+                        issues = []
+                        versions = discover(video, self.workspace, issues=issues)
+                        errors.extend(f"{video.name} — {issue['version']} — {issue['reason']}" for issue in issues)
                         if versions:
                             found[video] = versions
                     except (OSError, ValueError, KeyError, RuntimeError) as error:
@@ -147,13 +149,14 @@ class ComparisonView(ttk.Frame):
         return Path(getattr(self.owner.controller, 'source_dir', None) or self.workspace / 'data/videos/rgb')
 
     def filter(self):
+        from .comparison_sources import has_saved_corrections
         keep = set(self.selected())
         term = self.term.get().casefold().strip()
         self.tree.delete(*self.tree.get_children())
         self.visible_videos = {}
         for index, (video, versions) in enumerate(self.entries.items()):
             label = self.path_label(video)
-            if term not in label.casefold() or (self.corrected_only.get() and len(versions) < 2):
+            if term not in label.casefold() or (self.corrected_only.get() and not has_saved_corrections(versions)):
                 continue
             row = str(index)
             self.visible_videos[row] = video
@@ -211,25 +214,32 @@ class ComparisonView(ttk.Frame):
 
     def show_versions(self):
         videos = self.selected()
-        keys = sorted({key for video in videos for key in self.entries[video]}, key=lambda k: (k != 'original', k))
+        keys = sorted({key for video in videos for key in self.entries[video]}, key=lambda k: (k != 'original', not k.startswith('latest_corrections/'), k))
         for widget in self.version_list.winfo_children():
             widget.destroy()
         if not keys:
             ttk.Label(self.version_list, text='Select one or more source videos.',
                       wraplength=260, style='Muted.TLabel').pack(anchor='w', padx=5)
         for key in keys:
-            count = sum(key in self.entries[video] for video in videos)
+            versions = [self.entries[v][key] for v in videos if key in self.entries[v]]
+            count = len(versions)
+            latest = key.startswith('latest_corrections/')
+            edited = latest and any(version.edits for version in versions)
             if key not in self.checked:
-                self.checked[key] = tk.BooleanVar(self, value=True)
+                self.checked[key] = tk.BooleanVar(self, value=key == 'original' or edited)
             folder, _, leaf = key.rpartition('/')
             if key == 'original':
                 label = 'Original predictions'
+            elif key == 'latest_corrections/interpolated':
+                label = 'Latest corrections' if edited else 'Filtered boxes'
+            elif key == 'latest_corrections/smoothed':
+                label = 'Latest corrections · smoothed' if edited else 'Filtered boxes · smoothed'
             elif key == 'corrected':
-                label = 'Saved corrections'
+                label = 'Saved physical corrections'
             elif folder.startswith('qa_') and leaf in ('interpolated', 'smoothed'):
-                label = 'QA corrected' if leaf == 'interpolated' else 'QA smoothed'
+                label = 'Physical QA edits' if leaf == 'interpolated' else 'Smoothed physical QA edits'
             elif key.startswith('corrected/qa_'):
-                label = 'QA corrected'
+                label = 'Physical QA edits'
             else:
                 label = key
             ttk.Checkbutton(self.version_list, text=f'{label}  ({count})', variable=self.checked[key],
@@ -242,7 +252,7 @@ class ComparisonView(ttk.Frame):
         videos = self.selected()
         keys = {key for key, var in self.checked.items() if var.get()}
         jobs = sum(len(self.entries[v].keys() & keys) for v in videos)
-        self.summary.set(f'{len(videos)} videos selected · {jobs} overlays' if videos else 'Choose videos on the left.')
+        self.summary.set(f'Selected videos: {len(videos)}   ·   Overlays: {jobs}' if videos else 'Choose videos on the left.')
         self.render.state(['!disabled'] if jobs and not self.busy and not self.scanning else ['disabled'])
 
     def choose_folder(self):
@@ -316,9 +326,9 @@ class ComparisonView(ttk.Frame):
                 self.rescan.state(['!disabled'])
                 self.entries, errors = payload
                 self.filter()
-                status = f'{len(self.entries)} videos have saved tracks.'
+                status = f'Videos with saved tracks: {len(self.entries)}.'
                 if errors:
-                    status += f' {len(errors)} could not be read. {errors[0]}'
+                    status += f' Skipped {len(errors)}. {errors[0]}'
                 self.state.set(status)
             elif kind == 'progress':
                 self.state.set(payload)

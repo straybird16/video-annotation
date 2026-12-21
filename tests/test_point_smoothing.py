@@ -104,6 +104,23 @@ class SmoothingTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 validate_window(seconds)
 
+    def test_corrected_coordinates_are_not_replaced_with_native_raw_positions(self):
+        rows, metadata = self.fixture()
+        for row in rows:
+            row['raw_x'], row['raw_y'] = row['x']-30, row['y']
+        original = copy.deepcopy(rows)
+        smooth_rows(rows, metadata, 0, window_frames=5, max_shift_px=2.)
+        self.assertLess(max(abs(row['x']-raw['x']) for row, raw in zip(rows, original)), 2.01)
+        for row, raw in zip(rows, original):
+            self.assertEqual(row['raw_x'], raw['raw_x'])
+            self.assertEqual(row['qa_unsmoothed_x'], raw['x'])
+        first = copy.deepcopy(rows)
+        smooth_rows(rows, metadata, 0, window_frames=5, max_shift_px=2.)
+        for row, old in zip(rows, first):
+            self.assertEqual(row['x'], old['x'])
+        for frame in (0, 10, 20):
+            self.assertEqual(rows[frame]['x'], original[frame]['x'])
+
 
 if __name__ == "__main__":
     unittest.main()

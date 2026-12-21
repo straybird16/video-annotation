@@ -113,14 +113,17 @@ class PointLifecycleTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'termination bounds'):
             list(point_groups(tracks, metadata['point_ids'], metadata))
 
-    def test_never_initialized_exports_only_headers_but_review_keeps_source_interval(self):
+    def test_never_visible_tap_retains_native_samples_and_review_interval(self):
         tracks, metadata = self.export(np.zeros((8,3), bool))
-        self.assertEqual(len(tracks.read_text().splitlines()), 1)
-        self.assertEqual(metadata['point_rows'], 0)
+        self.assertEqual(len(tracks.read_text().splitlines()), 25)
+        self.assertEqual(metadata['point_rows'], 24)
         groups = list(point_groups(tracks, metadata['point_ids'], metadata))
         self.assertEqual(len(groups), 8)
         self.assertTrue(all(not visible for _, points in groups for _,visible in points.values()))
         self.assertEqual(TrackEdits(tracks).frames.tolist(), list(range(2,10)))
+        classical, old_policy = self.export(np.zeros((8,3), bool), classical=True, name='never_klt')
+        self.assertEqual(len(classical.read_text().splitlines()), 1)
+        self.assertEqual(old_policy['point_rows'], 0)
         with self.assertRaisesRegex(ValueError, 'missing'):
             tracks.write_text('frame,point_id,x,y,visible,visibility_logit\n2,10,20,70,1,1\n')
             list(point_groups(tracks, [10,20]))

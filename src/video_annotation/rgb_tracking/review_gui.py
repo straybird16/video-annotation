@@ -22,6 +22,37 @@ TAIL_CHOICES = {"Keep original tail": "keep", "Stop track": "stop", "Reconnect t
 SAVE_MODES = {"Separate copy": "copy", "Named track": "named"}
 
 
+def review_sources(folder, boxes=False):
+    """Find public model outputs only, excluding correction and materialization trees."""
+    if boxes:
+        candidates = [folder/"ostrack/tracks.json", *sorted(folder.glob("ostrack/guarded-*/tracks.json")),
+                      folder/"categorized/sam31/tracks.json", folder/"categorized/sam21/tracks.json"]
+    else:
+        candidates = []
+        for backend in ("klt-template", "klt-affine", "klt", "tapnextpp", "bootstapir"):
+            base = folder/backend
+            variants = [base]
+            if backend.startswith("klt-"):
+                variants.extend(base/model for model in ("adaptive", "homography", "affine", "similarity"))
+            for path in variants:
+                candidates.extend((path/"points.csv", path/"planar/points.csv", path/"physical/points.csv",
+                                   path/"unassigned/points.csv", path/"tracks.json"))
+        candidates.extend((folder/"categorized/tracks.json", folder/"categorized/native/planar/points.csv",
+                           folder/"categorized/native/physical/points.csv"))
+    names = {"klt-template": "KLT template", "klt-affine": "KLT affine", "klt": "KLT",
+             "tapnextpp": "TAPNext++", "bootstapir": "BootsTAPIR",
+             "categorized": "Categorized", "ostrack": "OSTrack"}
+    found = {}
+    for path in candidates:
+        if path.is_file():
+            backend, *parts = path.parent.relative_to(folder).parts
+            label = " / ".join((names[backend], *parts))
+            if boxes and backend == "categorized":
+                label = "SAM 3.1 boxes" if parts[0] == "sam31" else "SAM 2.1 boxes"
+            found[label] = path
+    return found
+
+
 def nearest_frame_index(frames, frame):
     """Find a represented absolute source frame, clamping seeks at the ends."""
     index = int(np.searchsorted(frames, frame))
@@ -40,9 +71,13 @@ class FrameCache:
         self.capacity, self.reader = capacity, reader or video_frames
         self.frames = OrderedDict()
         self.stream, self.next_frame = None, 0
+        from ..common.frame_reader import FrameReader
+        self.fast_reader = FrameReader(video, source, capacity=capacity) if reader is None else None
 
     def get(self, frame):
         frame = int(frame)
+        if self.fast_reader is not None:
+            return self.fast_reader.get(frame)
         if frame not in self.frames:
             if self.stream is None or frame < self.next_frame:
                 if self.stream is not None:
@@ -64,6 +99,8 @@ class FrameCache:
 
     def clear(self):
         self.frames.clear()
+        if self.fast_reader is not None:
+            self.fast_reader.close()
         if self.stream is not None:
             self.stream.close()
             self.stream = None
@@ -71,6 +108,9 @@ class FrameCache:
 
 class TrackReview(ttk.Frame if ttk is not None else object):
     """Review/correct existing predictions without changing their original CSV."""
+
+    boxes = False
+    edit_tip = "Click or drag to place a point. Corrections are saved separately."
 
     def __init__(self, parent, owner):
         if ttk is None:
@@ -85,12 +125,16 @@ class TrackReview(ttk.Frame if ttk is not None else object):
         self.controls, self.anchor_frames = [], []
         self.cancel, self.events = threading.Event(), queue.Queue()
         self.worker = self._poll_after = self._seek_after = None
-        self.path_var = tk.StringVar(value="Load the current video's predictions, or browse an existing point CSV.")
+        self.path_var = tk.StringVar(value="Choose a model or browse a saved track file.")
+        self.sources, self.feature_ids = {}, {}
+        self.source_var, self.feature_var = tk.StringVar(), tk.StringVar()
+        self.loaded_source = ""
         self.point_var, self.frame_var = tk.StringVar(), tk.StringVar(value="0")
-        self.step_var, self.trail_var = tk.StringVar(value="30"), tk.StringVar(value="30")
+        self.step_var, self.trail_var = tk.StringVar(value="16"), tk.StringVar(value="30")
         self.x_var, self.y_var = tk.StringVar(), tk.StringVar()
         self.visible_var = tk.BooleanVar(value=True)
         self.show_trail, self.only_selected = tk.BooleanVar(value=True), tk.BooleanVar(value=False)
+        self.auto_advance, self.advance_var = tk.BooleanVar(value=False), tk.StringVar(value="1")
         self.show_pose = tk.BooleanVar(value=False)
         self.reacquire_var = tk.StringVar(value=f"{getattr(getattr(owner, 'processor', None), 'reacquire_seconds', .5):g}")
         self.tail_var, self.join_var = tk.StringVar(value="Keep original tail"), tk.StringVar()
@@ -100,12 +144,19 @@ class TrackReview(ttk.Frame if ttk is not None else object):
         self.render_dir = tk.StringVar(value=str(ROOT/"outputs/videos/point_tracks"))
         self.ready_dir = tk.StringVar(value=str(ROOT/"data/pseudo-ground-truths/point_tracks_ready"))
         self._shortcut_bindings, self._shortcut_widgets = [], []
-        self.status = tk.StringVar(value="Cyan: original · amber: corrected. Lost points are hidden; click to add a recovery anchor.")
+        self.status = tk.StringVar(value=self.edit_tip)
 
         load = ttk.Frame(self)
         load.pack(fill="x")
-        self.button(load, "Load current tracks", self.load_current)
-        self.button(load, "Browse CSV…", self.browse)
+        ttk.Label(load, text="Model", style="Section.TLabel").pack(side="left")
+        self.source_picker = ttk.Combobox(load, textvariable=self.source_var, width=26, state="readonly")
+        self.source_picker.pack(side="left", padx=5)
+        self.control(self.source_picker, "readonly")
+        self.source_picker.bind("<<ComboboxSelected>>", lambda event: self.action(self.load_current))
+        self.button(load, "Reload", self.load_current)
+        self.button(load, "Original", self.load_original)
+        self.button(load, "Browse…", self.browse)
+        self.button(load, "Jump guard…", self.jump_guard)
         self.track_caption = ttk.Label(load, text="Choose saved tracks to review", style="Muted.TLabel",
                                        anchor="e", width=1)
         self.track_caption.pack(side="right", fill="x", expand=True, padx=8)
@@ -121,25 +172,32 @@ class TrackReview(ttk.Frame if ttk is not None else object):
         grace_label.pack(side="left")
         self.grace_entry = self.entry(policy, self.reacquire_var, 7, self.apply_reacquisition_policy)
         self.button(policy, "Apply grace", self.apply_reacquisition_policy)
-        ttk.Label(policy, text="Source-video time · default 0.5 · 0 ends immediately").pack(side="left", padx=7)
+        ttk.Label(policy, text="Bounded tracks only · default 0.5 · TAP keeps reappearances").pack(side="left", padx=7)
         tooltip = getattr(owner, "parameter_tooltip", None)
         if tooltip is not None:
             for widget in (grace_label, self.grace_entry):
-                tooltip(widget, "reacquire_seconds", help_text="Maximum source-video seconds a lost point may recover before its track ends. Uses source FPS, never overlay FPS. Applies to this corrected track and future tracking runs. Click the video to add a manual recovery anchor even after an end.")
+                tooltip(widget, "reacquire_seconds", help_text="Grace applies to bounded KLT/planar tracks in source seconds. TAP retains native reappearances; explicit Stop/End still cuts any track. Click the source video to add a manual recovery anchor.")
         seek = ttk.Frame(self)
         seek.pack(fill="x", pady=4)
-        ttk.Label(seek, text="Point ID:").pack(side="left")
-        self.points = ttk.Combobox(seek, textvariable=self.point_var, width=8, state="readonly")
+        if not self.boxes:
+            ttk.Label(seek, text="Type", style="Section.TLabel").pack(side="left")
+            self.feature_picker = ttk.Combobox(seek, textvariable=self.feature_var, width=17, state="readonly")
+            self.feature_picker.pack(side="left", padx=(5, 10))
+            self.control(self.feature_picker, "readonly")
+            self.feature_picker.bind("<<ComboboxSelected>>", lambda event: self.action(self.select_type))
+        ttk.Label(seek, text="Track ID", style="Section.TLabel").pack(side="left")
+        self.points = ttk.Combobox(seek, textvariable=self.point_var, width=5, state="readonly")
         self.points.pack(side="left", padx=4)
         self.control(self.points, "readonly")
-        self.points.bind("<<ComboboxSelected>>", lambda event: self.action(self.point_changed))
-        ttk.Label(seek, text="Source frame:").pack(side="left")
-        self.entry(seek, self.frame_var, 9, lambda: self.seek(int(self.frame_var.get())))
+        self.points.bind("<<ComboboxSelected>>", lambda event: self.action(self.select_track))
+        self.button(seek, "Track start", self.track_start)
+        ttk.Label(seek, text="Frame").pack(side="left", padx=(10, 0))
+        self.entry(seek, self.frame_var, 6, lambda: self.seek(int(self.frame_var.get())))
         self.button(seek, "Go", lambda: self.seek(int(self.frame_var.get())))
-        self.button(seek, "Previous label", lambda: self.step(-1))
-        self.button(seek, "Next label", lambda: self.step(1))
-        ttk.Label(seek, text="Tune N:").pack(side="left", padx=(8, 2))
-        self.entry(seek, self.step_var, 5)
+        self.button(seek, "← Back", lambda: self.step(-1))
+        self.button(seek, "Next →", lambda: self.step(1))
+        ttk.Label(seek, text="Step").pack(side="left", padx=(8, 2))
+        self.entry(seek, self.step_var, 4)
         navigation = ttk.Frame(self)
         navigation.pack(fill="x", pady=(0, 4))
         self.slider = ttk.Scale(navigation, from_=0, to=1, command=self.slider_changed)
@@ -162,8 +220,26 @@ class TrackReview(ttk.Frame if ttk is not None else object):
         body.add(inspector, weight=0)
         side = ttk.Frame(inspector.body, padding=(7, 0))
         side.pack(fill="both", expand=True)
-        ttk.Label(side, text="Manual anchors (selected point)").pack(anchor="w")
-        self.anchors = tk.Listbox(side, width=31, height=10, exportselection=False,
+        scope = ttk.Frame(side)
+        scope.pack(fill="x")
+        for text, single in (("All in type", False), ("Single track", True)):
+            radio = ttk.Radiobutton(scope, text=text, variable=self.only_selected, value=single,
+                                    command=self.view_changed)
+            radio.pack(side="left")
+            self.control(radio)
+        advance = ttk.Frame(side)
+        advance.pack(fill="x", pady=(0, 6))
+        self.advance_check = ttk.Checkbutton(advance, text="Auto-advance", variable=self.auto_advance,
+                                             command=self.update_advance_controls)
+        self.advance_check.pack(side="left")
+        self.control(self.advance_check)
+        self.advance_entry = self.entry(advance, self.advance_var, 4)
+        ttk.Label(advance, text="frames").pack(side="left")
+        self.update_advance_controls()
+        if tooltip is not None:
+            tooltip(self.advance_check, "auto_advance", help_text="In Single track, move forward this many source frames after placing a point or box. The last frame stays open.")
+        ttk.Label(side, text="Manual anchors", style="Section.TLabel").pack(anchor="w")
+        self.anchors = tk.Listbox(side, width=27, height=6, exportselection=False,
                                   selectmode="extended", activestyle="dotbox", takefocus=True)
         self.anchors.pack(fill="both", expand=True, pady=4)
         self.control(self.anchors)
@@ -178,7 +254,7 @@ class TrackReview(ttk.Frame if ttk is not None else object):
         visibility.pack(fill="x")
         self.button(visibility, "Mark visible", lambda: self.mark_anchors_visible(True))
         self.button(visibility, "Mark occluded", lambda: self.mark_anchors_visible(False))
-        ttk.Label(point_controls, text="Ctrl/Shift: select several · ↑/↓: select\nDelete/Backspace: remove selected", justify="left").pack(anchor="w", pady=4)
+        ttk.Label(point_controls, text="Ctrl or Shift to select several.\nDelete removes selected anchors.", style="Muted.TLabel").pack(anchor="w", pady=4)
         xy = ttk.Frame(point_controls)
         xy.pack(fill="x", pady=6)
         ttk.Label(xy, text="X:").pack(side="left")
@@ -190,7 +266,8 @@ class TrackReview(ttk.Frame if ttk is not None else object):
         visible.pack(anchor="w")
         self.control(visible)
         self.button(point_controls, "Set anchor at X/Y", self.set_numeric, side="top")
-        ttk.Label(point_controls, text="Cyan = original\nAmber = corrected\nLost/occluded points are hidden", justify="left").pack(anchor="w", pady=8)
+        ttk.Label(point_controls, text="Cyan original   ·   Amber corrected\nCtrl+S to save   ·   Ctrl+Z to undo", style="Muted.TLabel").pack(anchor="w", pady=8)
+        self.button(point_controls, "Delete track", self.delete_track, side="top")
         self.anchors.pack_forget()
         self.anchors.pack(fill='both', expand=True, pady=4)
 
@@ -208,17 +285,17 @@ class TrackReview(ttk.Frame if ttk is not None else object):
         self.button(reconnect, "Suggest last + N", self.suggest_join)
         view = ttk.Frame(advanced.body)
         view.pack(fill="x", pady=4)
-        for title, variable in (("Recent trail", self.show_trail), ("Hide other points", self.only_selected)):
-            widget = ttk.Checkbutton(view, text=title, variable=variable, command=lambda: self.action(self.redraw))
-            widget.pack(side="left", padx=(0, 8))
-            self.control(widget)
-        pose_view = ttk.Checkbutton(view, text='Patch pose (warped circle + arrow)', variable=self.show_pose,
-                                   command=lambda: self.action(self.toggle_pose))
-        pose_view.pack(side='left', padx=(0, 8)); self.control(pose_view)
+        trail = ttk.Checkbutton(view, text="Recent trail", variable=self.show_trail, command=lambda: self.action(self.redraw))
+        trail.pack(side="left", padx=(0, 8))
+        self.control(trail)
+        if not self.boxes:
+            pose_view = ttk.Checkbutton(view, text='Patch pose (warped circle + arrow)', variable=self.show_pose,
+                                       command=lambda: self.action(self.toggle_pose))
+            pose_view.pack(side='left', padx=(0, 8)); self.control(pose_view)
         ttk.Label(view, text="Trail frames:").pack(side="left")
         self.entry(view, self.trail_var, 6, self.redraw)
         self.button(view, "Update view", self.redraw)
-        ttk.Label(view, text="←/→: labels · Ctrl+S: save · Ctrl+Z: undo · Delete: anchor").pack(side="left", padx=8)
+        ttk.Label(view, text="← / →  Step    , / .  One frame    Home / End  First or last frame", style="Muted.TLabel").pack(side="left", padx=8)
         save_options = ttk.Frame(advanced.body)
         save_options.pack(fill="x", pady=3)
         ttk.Label(save_options, text="Save mode:").pack(side="left")
@@ -235,6 +312,7 @@ class TrackReview(ttk.Frame if ttk is not None else object):
         self.button(actions, "Render corrected MP4", self.render)
         self.cancel_button = ttk.Button(actions, text="Cancel task", command=self.cancel.set, state="disabled")
         self.cancel_button.pack(side="left", padx=4)
+        ttk.Label(actions, text="← / →   Step       , / .   One frame       Ctrl+Z   Undo", style="Muted.TLabel").pack(side="right", padx=6)
         show_batch = tk.BooleanVar(value=False)
         batch_toggle = ttk.Checkbutton(advanced.body, text='Show batch render / export tools', variable=show_batch)
         batch_toggle.pack(anchor='w', pady=3)
@@ -273,7 +351,7 @@ class TrackReview(ttk.Frame if ttk is not None else object):
         self.controls.append((widget, state))
 
     def button(self, parent, text, function, side="left"):
-        button = ttk.Button(parent, text=text, command=lambda: self.action(function))
+        button = ttk.Button(parent, text=text, width=0, command=lambda: self.action(function))
         button.pack(side=side, padx=3, pady=2)
         self.control(button)
         return button
@@ -319,7 +397,7 @@ class TrackReview(ttk.Frame if ttk is not None else object):
         if self.closed or self.busy or self.model is None or getattr(self.owner.controller, "busy", False):
             return None
         notebook = getattr(self.owner, "notebook", None)
-        if notebook is not None and notebook.select() != str(self.owner.review_frame):
+        if notebook is not None and notebook.select() != str(getattr(self.owner, getattr(self, 'review_tab_attribute', 'review_frame'))):
             return None
         if not self.winfo_ismapped():
             return None
@@ -342,7 +420,7 @@ class TrackReview(ttk.Frame if ttk is not None else object):
     def require_model(self):
         self.require_idle()
         if self.model is None:
-            raise ValueError("Load a prediction CSV first")
+            raise ValueError("Load a model track or browse a JSON or CSV file first")
         return self.model
 
     def tail_options(self):
@@ -372,19 +450,72 @@ class TrackReview(ttk.Frame if ttk is not None else object):
             self.status.set("Cancelling output task; wait for it to finish, then retry leaving.")
             return False
         if self.dirty:
-            if not messagebox.askyesno("Unsaved track corrections", "Discard unsaved track corrections? Saved/original CSVs remain unchanged.", parent=self):
+            if not messagebox.askyesno("Unsaved track corrections", "Discard unsaved track corrections? Saved tracks remain unchanged.", parent=self, default="no"):
                 return False
             self.load_path(self.last_saved_path, confirm=False)
         return True
 
     def load_current(self):
-        if self.owner.processor is None:
-            raise ValueError("No point tracker is selected")
-        self.load_path(self.owner.processor.paths_for(self.owner.controller.video)["tracks"])
+        self.require_idle()
+        requested = self.source_var.get()
+        self.source_var.set(self.loaded_source)
+        if self.can_leave():
+            return self.video_selected(self.owner.controller.video, preferred=requested)
+
+    def load_original(self):
+        if self.loaded_source not in self.sources:
+            raise ValueError("Select a saved model first.")
+        self.load_path(self.sources[self.loaded_source])
+
+    def video_selected(self, video, *, preferred=None):
+        """Follow the shared video browser without leaving stale tracks visible."""
+        from ..common.source_paths import video_key
+        from .publication import preferred_tracks
+        folder = ROOT/"data/pseudo-ground-truths/point_tracks"/video_key(video)
+        self.sources = review_sources(folder, self.boxes)
+        self.source_picker.configure(values=tuple(self.sources))
+        preferred = preferred or self.loaded_source
+        self.loaded_source = preferred if preferred in self.sources else next(iter(self.sources), "")
+        self.source_var.set(self.loaded_source)
+        if self.cache is not None:
+            self.cache.clear()
+        self.model = self.cache = self.pose_data = self.preview_data = self.last_saved_path = None
+        self.feature_ids = {}
+        self.sync_tracks()
+        self._anchor_point_id = None
+        self.anchor_frames = []
+        self.anchors.delete(0, 'end')
+        self.canvas.delete('all')
+        self.path_var.set(f'Selected: {video}')
+        self.track_caption.configure(text="Choose saved tracks to review")
+        if self.loaded_source:
+            base = self.sources[self.loaded_source]
+            name = self.track_name.get().strip()
+            if not name or name == "corrected/tracks.json":
+                name = "corrected/points.csv"
+            def load_saved():
+                try:
+                    path = preferred_tracks(base, name=name)
+                    if path != base:
+                        return self.load_path(path, confirm=False)
+                except (OSError, ValueError, KeyError) as error:
+                    self.load_path(base, confirm=False)
+                    self.status.set(f"Showing original. Could not load saved corrections. {error}")
+                    return
+                self.load_path(base, confirm=False)
+            self.action(load_saved)
+            return self.model is not None
+        kind = "box" if self.boxes else "point"
+        self.status.set(f"No {kind} tracks yet. Run tracking for this video, or browse a saved track file.")
+        return False
+
+    def jump_guard(self):
+        from .jump_guard_gui import show_jump_guard
+        show_jump_guard(self)
 
     def browse(self):
-        filename = filedialog.askopenfilename(parent=self, title="Open original or manually edited point CSV",
-            initialdir=ROOT/"data/pseudo-ground-truths/point_tracks", filetypes=[("Point tracks", "*.csv")])
+        filename = filedialog.askopenfilename(parent=self, title="Open original or corrected tracks",
+            initialdir=ROOT/"data/pseudo-ground-truths/point_tracks", filetypes=[("Tracks", "*.json *.csv")])
         if filename:
             self.load_path(filename)
 
@@ -394,10 +525,16 @@ class TrackReview(ttk.Frame if ttk is not None else object):
         if confirm and not self.can_leave():
             return
         from .manual_tracks import TrackEdits
+        from .labeler import REFERENCE_TYPES
+        from .render import _point_categories
         from .video_geometry import display_rotation
         from video_annotation.common.video import probe_video
         path = contained_path(path, "data")
-        model = TrackEdits(path)
+        factory = getattr(self, 'model_factory', TrackEdits)
+        model = factory(path)
+        if factory is TrackEdits and model.metadata.get('object_geometry') == 'axis-aligned box':
+            from video_annotation.mask_tracking.box_manual_tracks import BoxTrackEdits
+            model = BoxTrackEdits(path)
         if not model.has_saved_policy:
             model.set_reacquire_seconds(getattr(getattr(self.owner, "processor", None), "reacquire_seconds", .5))
         source = probe_video(model.video)[0]
@@ -405,11 +542,23 @@ class TrackReview(ttk.Frame if ttk is not None else object):
             raise ValueError("Track and displayed source-video dimensions differ")
         if display_rotation(source) != display_rotation(model.metadata):
             raise ValueError("Track and source-video display rotations differ")
+        groups = {}
+        for identity, category in _point_categories(model.metadata).items():
+            group = "Object" if self.boxes else REFERENCE_TYPES[category]
+            groups.setdefault(group, []).append(identity)
         cache = FrameCache(model.video, source)
-        cache.get(int(model.frames[0]))
+        try:
+            cache.get(int(model.frames[0]))
+        except BaseException:
+            cache.clear()
+            raise
         if self.cache is not None:
             self.cache.clear()
         self.model, self.cache, self.last_saved_path = model, cache, path
+        if path.suffix.lower() == '.json' and self.track_name.get() == 'corrected/points.csv':
+            self.track_name.set('corrected/tracks.json')
+        elif path.suffix.lower() == '.csv' and self.track_name.get() == 'corrected/tracks.json':
+            self.track_name.set('corrected/points.csv')
         self.pose_data = None
         if self.show_pose.get():
             self.load_pose_preview()
@@ -418,19 +567,77 @@ class TrackReview(ttk.Frame if ttk is not None else object):
             self.after_cancel(self._seek_after)
             self._seek_after = None
         self.loading = True
-        self.points.configure(values=tuple(map(str, model.point_ids)))
-        self.point_var.set(str(model.point_ids[0]))
+        self.loaded_source = next((label for label, base in self.sources.items() if base == model.public_tracks), "")
+        self.source_var.set(self.loaded_source)
+        self.feature_ids = groups
+        self.point_var.set("")
+        self.sync_tracks()
         self.tail_var.set(next(title for title, value in TAIL_CHOICES.items() if value == model.tail))
         self.join_var.set("" if model.join_frame is None else str(model.join_frame))
         self.slider.configure(from_=int(model.frames[0]), to=int(model.frames[-1]))
         self.loading = False
-        self.path_var.set(f"Opened: {path}\nOriginal: {model.tracks}")
-        self.track_caption.configure(text=" / ".join(path.parts[-3:]))
+        self.path_var.set(f"Opened: {path}\nOriginal: {model.public_tracks}")
+        version = "Saved corrections" if model.output else "Model-generated"
+        self.track_caption.configure(text=f"{version}  ·  {model.video.name}")
         self.preview_data = model.preview(tail=model.tail, join_frame=model.join_frame)
-        self.seek(int(model.frames[0]))
-        self.status.set("Choose a point and source frame; click/drag or enter X/Y to add an anchor. Original CSV stays unchanged. " + model.status)
+        self.track_start()
+        tip = self.edit_tip
+        if self.boxes and model.metadata.get("tracker") == "categorized":
+            tip += " Box edits leave the original masks intact."
+        self.status.set(tip + " " + model.status)
+
+    def sync_tracks(self):
+        """Filter choices only. Hidden categories stay in the correction model."""
+        groups = self.feature_ids
+        if not self.boxes:
+            self.feature_picker.configure(values=tuple(groups))
+        if self.feature_var.get() not in groups:
+            self.feature_var.set(next(iter(groups), ""))
+        ids = groups.get(self.feature_var.get(), ())
+        self.type_ids = [i for i in ids if i not in self.model.deleted_ids] if self.model else []
+        choices = tuple(map(str, self.type_ids))
+        self.points.configure(values=choices)
+        if self.point_var.get() not in choices:
+            self.point_var.set(choices[0] if choices else "")
+
+    def select_type(self):
+        self.sync_tracks()
+        self.select_track()
+
+    def select_track(self):
+        self.require_model()
+        self.canvas.focus_set()
+        _, column = self.selected_point()
+        frame = int(self.model.frames[self.frame_index])
+        if column is not None:
+            frame = max(frame, int(self.model.query_frames[column]))
+        self.seek(frame)
+
+    def track_start(self):
+        model = self.require_model()
+        _, column = self.selected_point()
+        self.seek(model.frames[0] if column is None else model.query_frames[column])
+
+    def view_changed(self):
+        self.update_advance_controls()
+        self.canvas.focus_set()
+        self.action(self.redraw)
+
+    def update_advance_controls(self):
+        enabled = self.only_selected.get()
+        self.advance_check.configure(state="normal" if enabled else "disabled")
+        self.advance_entry.configure(state="normal" if enabled and self.auto_advance.get() else "disabled")
+
+    def visible_columns(self):
+        if self.only_selected.get():
+            _, column = self.selected_point()
+            return [] if column is None else [column]
+        ids = set(getattr(self, "type_ids", self.model.point_ids))
+        return [column for column, identity in enumerate(self.model.point_ids) if identity in ids]
 
     def selected_point(self):
+        if not self.point_var.get():
+            return None, None
         identity = int(self.point_var.get())
         return identity, self.model.point_ids.index(identity)
 
@@ -452,7 +659,7 @@ class TrackReview(ttk.Frame if ttk is not None else object):
 
     def step(self, direction):
         self.require_model()
-        self.seek(int(self.model.frames[self.frame_index]) + direction*self.positive_int(self.step_var, "Tune N"))
+        self.seek(int(self.model.frames[self.frame_index]) + direction*self.positive_int(self.step_var, "Step"))
 
     def slider_changed(self, value):
         if self.loading or self.model is None or self.busy:
@@ -464,6 +671,12 @@ class TrackReview(ttk.Frame if ttk is not None else object):
     def point_changed(self):
         self.require_model()
         _, column = self.selected_point()
+        if column is None:
+            self.x_var.set("")
+            self.y_var.set("")
+            self.sync_anchors()
+            self.redraw()
+            return
         xy, visible, labels = self.preview_data
         self.x_var.set(f"{xy[self.frame_index, column, 0]:.3f}")
         self.y_var.set(f"{xy[self.frame_index, column, 1]:.3f}")
@@ -474,6 +687,10 @@ class TrackReview(ttk.Frame if ttk is not None else object):
     def sync_anchors(self, selected_frames=None, active_frame=None):
         """Retain source-frame selections across preview/list refreshes."""
         identity, _ = self.selected_point()
+        if identity is None:
+            self.anchor_frames = []
+            self.anchors.delete(0, "end")
+            return
         same_point = getattr(self, "_anchor_point_id", None) == identity
         old_frames = self.anchor_frames
         if selected_frames is None and same_point:
@@ -544,11 +761,15 @@ class TrackReview(ttk.Frame if ttk is not None else object):
         return [self.anchor_frames[int(index)] for index in self.anchors.curselection()
                 if int(index) < len(self.anchor_frames)]
 
-    def refresh_preview(self):
+    def refresh_preview(self, *, frame=None):
         model = self.require_model()
         tail, join = self.tail_options()
         self.preview_data = model.preview(tail=tail, join_frame=join)
-        self.point_changed()
+        self.sync_tracks()
+        if frame is None:
+            self.point_changed()
+        else:
+            self.seek(frame)
         if model.status:
             self.status.set(model.status)
 
@@ -571,6 +792,8 @@ class TrackReview(ttk.Frame if ttk is not None else object):
 
     def press(self, event):
         self.require_model()
+        if self.selected_point()[0] is None:
+            return
         self.canvas.focus_set()
         self.drag_xy = self.transform.to_source(event.x, event.y)
         self.redraw()
@@ -590,15 +813,26 @@ class TrackReview(ttk.Frame if ttk is not None else object):
             self.set_anchor(point)
 
     def set_numeric(self):
-        self.set_anchor([float(self.x_var.get()), float(self.y_var.get())])
+        self.set_anchor([float(self.x_var.get()), float(self.y_var.get())], visible=self.visible_var.get())
 
-    def set_anchor(self, point):
+    def set_anchor(self, point, *, visible=True):
+        """Clicks recover hidden predictions. Numeric editing can also mark absence."""
         model = self.require_model()
         identity, _ = self.selected_point()
         frame = int(model.frames[self.frame_index])
-        model.set_anchor(identity, frame, point[0], point[1], visible=bool(self.visible_var.get()))
-        self.refresh_preview()
-        self.status.set(f"Manual anchor: point {identity}, source frame {frame}. Unsaved edited copy. " + model.status)
+        advance = self.advance_frames()
+        model.set_anchor(identity, frame, point[0], point[1], visible=bool(visible))
+        self.anchor_placed(identity, frame, advance)
+
+    def advance_frames(self):
+        if self.only_selected.get() and self.auto_advance.get():
+            return self.positive_int(self.advance_var, "Auto-advance")
+        return 0
+
+    def anchor_placed(self, identity, frame, advance):
+        self.sync_anchors(selected_frames=[frame], active_frame=frame)
+        self.refresh_preview(frame=frame + advance if advance else None)
+        self.status.set(f"Unsaved anchor on track {identity} at frame {frame}. " + self.model.status)
 
     def delete_anchor(self, *, current_only=False):
         model = self.require_model()
@@ -614,6 +848,16 @@ class TrackReview(ttk.Frame if ttk is not None else object):
         if closest is not None:
             self.seek(closest)
         self.status.set(f"Removed {count} manual anchor(s). Ctrl+Z restores this batch.")
+
+    def delete_track(self):
+        model = self.require_model()
+        identity, _ = self.selected_point()
+        if identity is None:
+            return
+        model.delete_track(identity)
+        self.drag_xy = None
+        self.refresh_preview()
+        self.status.set(f"Deleted track {identity} from the corrected copy. Ctrl+Z restores it. Save corrections applies this edit.")
 
     def mark_anchors_visible(self, visible):
         model = self.require_model()
@@ -633,7 +877,7 @@ class TrackReview(ttk.Frame if ttk is not None else object):
         model = self.require_model()
         anchors = [frame for points in model.anchors.values() for frame in points]
         last = max(anchors) if anchors else int(model.frames[self.frame_index])
-        index = nearest_frame_index(model.frames, last+self.positive_int(self.step_var, "Tune N"))
+        index = nearest_frame_index(model.frames, last+self.positive_int(self.step_var, "Step"))
         self.tail_var.set("Reconnect to original")
         self.join_var.set(str(int(model.frames[index])))
         self.refresh_preview()
@@ -661,7 +905,11 @@ class TrackReview(ttk.Frame if ttk is not None else object):
         self.canvas.delete("all")
         self.canvas.create_image(left, top, image=self.photo, anchor="nw")
         identity, column = self.selected_point()
-        columns = [column] if self.only_selected.get() else range(len(self.model.point_ids))
+        if column is None:
+            self.canvas.create_text(8, 8, text=f"Source frame {frame} · all tracks deleted in this type · Ctrl+Z to restore",
+                fill="white", anchor="nw", font="TkDefaultFont")
+            return
+        columns = self.visible_columns()
         xy, visible, labels = self.preview_data
         length = self.positive_int(self.trail_var, "Trail length") if self.show_trail.get() else 0
         first = max(0, self.frame_index-length+1)
@@ -690,7 +938,7 @@ class TrackReview(ttk.Frame if ttk is not None else object):
                 point = self.drag_xy if selected and self.drag_xy is not None else xy[self.frame_index, point_column]
                 px, py = self.transform.to_canvas(*point)
                 self.canvas.create_text(px+9, py-9, text=str(point_id), fill="#ffffff", anchor="sw", font="TkDefaultFont")
-        self.canvas.create_text(8, 8, text=f"Source frame {frame} · point {identity} · {labels[self.frame_index, column]}",
+        self.canvas.create_text(8, 8, text=f"Source frame {frame} · track {identity} · {labels[self.frame_index, column]}",
             fill="white", anchor="nw", font="TkDefaultFont")
 
     def load_pose_preview(self):
@@ -708,11 +956,10 @@ class TrackReview(ttk.Frame if ttk is not None else object):
         xy, visible, _ = self.preview_data
         selected, _ = self.selected_point()
         result = {}
-        for column, identity in enumerate(self.model.point_ids):
+        for column in self.visible_columns():
+            identity = self.model.point_ids[column]
             row = self.pose_data['rows_by_frame'].get(frame, {}).get(identity)
             if row is None or not visible[self.frame_index, column]:
-                continue
-            if self.only_selected.get() and identity != selected:
                 continue
             if identity == selected and self.drag_xy is not None:
                 continue
@@ -725,7 +972,7 @@ class TrackReview(ttk.Frame if ttk is not None else object):
         model = self.require_model()
         self.apply_reacquisition_policy(announce=False)
         tail, join = self.tail_options()
-        frame, point = int(model.frames[self.frame_index]), int(self.point_var.get())
+        frame, point = int(model.frames[self.frame_index]), self.selected_point()[0]
         mode = SAVE_MODES[self.save_mode.get()] if output is None else "copy"
         if output is None:
             from .publication import save_review
@@ -735,7 +982,7 @@ class TrackReview(ttk.Frame if ttk is not None else object):
         # Reopen the saved artifact so the view and the next save share the
         # same immutable base while retaining the selected source frame/point.
         self.load_path(output, confirm=False)
-        if point in self.model.point_ids:
+        if point in self.model.active_point_ids:
             self.point_var.set(str(point))
         self.seek(frame)
         self.status.set(f"Saved corrections: {output}. " + self.model.status)
@@ -743,15 +990,16 @@ class TrackReview(ttk.Frame if ttk is not None else object):
 
     def save_as(self):
         model = self.require_model()
+        use_json = model.public_input.suffix.lower() == '.json'
         filename = filedialog.asksaveasfilename(parent=self, title="Save edited copy under data",
-            initialdir=model.tracks.parent/"manual", initialfile="points.csv", defaultextension=".csv",
-            filetypes=[("Point tracks", "*.csv")])
+            initialdir=model.public_tracks.parent/"manual", initialfile="tracks.json" if use_json else "points.csv",
+            defaultextension=".json" if use_json else ".csv", filetypes=[("Tracks", "*.json *.csv")])
         return self.save(filename) if filename else None
 
     def render(self):
         model = self.require_model()
-        # Rendering an unchanged prediction must not convert it into a manual
-        # center-only export, which intentionally omits the original fitted H.
+        # Unchanged predictions can render directly; saved corrections preserve
+        # fitted H on unchanged rows and invalidate only changed geometry.
         tracks = self.save() if self.dirty else Path(self.last_saved_path or model.input_tracks)
         if tracks is None:
             return
@@ -834,7 +1082,12 @@ class TrackReview(ttk.Frame if ttk is not None else object):
                 self.busy = False
                 for widget, state in self.controls:
                     widget.configure(state=state)
+                self.update_advance_controls()
                 self.cancel_button.configure(state="disabled")
+                if kind == 'done' and value.get('correction_proposal') == 'acceleration_jump_guard':
+                    self.load_path(value['output'],confirm=False)
+                    self.status.set(f"Proposal saved: {value['affected_tracks']} tracks cut, {value['discarded_samples']} samples removed. {value['output']}")
+                    continue
                 self.status.set(f"Completed: {value['output']}" if kind == "done" else f"Output task stopped: {value}. Saved CSVs are retained.")
         except queue.Empty:
             pass

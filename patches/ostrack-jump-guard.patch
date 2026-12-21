@@ -1,0 +1,74 @@
+diff --git a/lib/test/tracker/ostrack.py b/lib/test/tracker/ostrack.py
+index 3674779..08ce27f 100644
+--- a/lib/test/tracker/ostrack.py
++++ b/lib/test/tracker/ostrack.py
+@@ -17,6 +17,7 @@ from lib.utils.ce_utils import generate_mask_cond
+ 
+ 
+ class OSTrack(BaseTracker):
++    ACCELERATION_GUARD_VERSION = 1
+     def __init__(self, params, dataset_name):
+         super(OSTrack, self).__init__(params)
+         network = build_ostrack(params.cfg, training=False)
+@@ -64,6 +65,12 @@ class OSTrack(BaseTracker):
+ 
+         # save states
+         self.state = info['init_bbox']
++        self.center_acceleration_limit = float(getattr(self.params, 'center_acceleration_limit', 0))
++        if not math.isfinite(self.center_acceleration_limit) or self.center_acceleration_limit < 0:
++            raise ValueError('center_acceleration_limit must be finite nonnegative pixels/frame^2')
++        self._center_history = [(self.state[0] + self.state[2] / 2,
++                                 self.state[1] + self.state[3] / 2)]
++        self._jump_guard_rejection = None
+         self.frame_id = 0
+         if self.save_all_boxes:
+             '''save all predicted boxes'''
+@@ -71,6 +78,9 @@ class OSTrack(BaseTracker):
+             return {"all_boxes": all_boxes_save}
+ 
+     def track(self, image, info: dict = None):
++        if self._jump_guard_rejection is not None:
++            return {"target_bbox": self.state, "target_visible": False,
++                    "jump_guard": self._jump_guard_rejection}
+         H, W, _ = image.shape
+         self.frame_id += 1
+         x_patch_arr, resize_factor, x_amask_arr = sample_target(image, self.state, self.params.search_factor,
+@@ -93,7 +103,10 @@ class OSTrack(BaseTracker):
+         pred_box = (pred_boxes.mean(
+             dim=0) * self.params.search_size / resize_factor).tolist()  # (cx, cy, w, h) [0,1]
+         # get the final box result
+-        self.state = clip_box(self.map_box_back(pred_box, resize_factor), H, W, margin=10)
++        candidate = clip_box(self.map_box_back(pred_box, resize_factor), H, W, margin=10)
++        rejection = self._update_state(candidate)
++        if rejection is not None:
++            return {"target_bbox": self.state, "target_visible": False, "jump_guard": rejection}
+ 
+         # for debug
+         if self.debug:
+@@ -131,6 +144,26 @@ class OSTrack(BaseTracker):
+         else:
+             return {"target_bbox": self.state}
+ 
++    def _update_state(self, candidate):
++        """Optional hard jump guard before accepting the next native state.
++
++        Zero disables it. Two accepted centers are required; no acceleration is
++        assumed for the initial two frames. A rejection leaves state/history
++        untouched and latches termination until initialize() is called again.
++        """
++        center = (candidate[0] + candidate[2] / 2, candidate[1] + candidate[3] / 2)
++        if self.center_acceleration_limit and len(self._center_history) == 2:
++            first, last = self._center_history
++            acceleration = math.hypot(center[0] - 2 * last[0] + first[0],
++                                      center[1] - 2 * last[1] + first[1])
++            if acceleration > self.center_acceleration_limit:
++                self._jump_guard_rejection = dict(acceleration_px_per_frame2=acceleration,
++                    limit_px_per_frame2=self.center_acceleration_limit, rejected_bbox=list(candidate))
++                return self._jump_guard_rejection
++        self.state = candidate
++        self._center_history = self._center_history[-1:] + [center]
++        return None
++
+     def map_box_back(self, pred_box: list, resize_factor: float):
+         cx_prev, cy_prev = self.state[0] + 0.5 * self.state[2], self.state[1] + 0.5 * self.state[3]
+         cx, cy, w, h = pred_box

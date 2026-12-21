@@ -1,24 +1,27 @@
 """Shared point export and lazy, reusable folder processing without GUI imports."""
 import csv
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from collections import Counter
 import hashlib
+import heapq
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
 import time
+import tempfile
 from uuid import uuid4
 
 import numpy as np
 
 from video_annotation.common.video import probe_video
+from video_annotation.common.source_paths import video_key
 from .annotations import read_reference, sequence_id, validate_reference
 from .tapnextpp import (CHECKPOINTS, DEFAULT_REPO, ROOT, Tracker, chunks, contained_path,
                        query_tensor_array, track_paths, video_frames, write_json)
 from .video_geometry import DISPLAY_COORDINATE_SPACE, VIDEO_GEOMETRY_VERSION, display_rotation
-from .backends import BACKENDS, make_tracker, validate_backend_options
+from .backends import BACKENDS, close_tracker, make_tracker, validate_backend_options
 
 WARP_COLUMNS = tuple(f"warp_h{i}{j}" for i in range(3) for j in range(3))
 POSE_COLUMNS = ("rotation_degrees", "scale", "pose_valid", "rotation_valid", "scale_valid",
@@ -42,8 +45,18 @@ QUALITY_COLUMNS = ("frame", "point_id", "valid", "fb_error", "lk_error", "featur
                    "center_innovation_px", "center_motion_penalty", "temporal_regularization_px",
                    "template_motion_consistent", "template_stable_count", "template_admission",
                    "acceleration_penalty", "stationary_bonus", "candidate_rank", "prediction_score",
-                   "prediction_fast_accepted", "prediction_candidates", "prediction_radius_px", "prediction_search_mode")
-QUALITY_SCHEMA_VERSION = 8
+                   "prediction_fast_accepted", "prediction_candidates", "prediction_radius_px", "prediction_search_mode",
+                   "shape_regularized_modes", "shape_model_action", "shape_model_score_gain",
+                   "masked_translation_candidates", "masked_translation_radius_px", "masked_translation_locations", "masked_translation_score",
+                   "illumination_guard_used", "illumination_candidates", "illumination_margin",
+                   "illumination_score", "illumination_support_fraction", "illumination_textured_fraction",
+                   "illumination_quadrants", "illumination_overlap", "illumination_raw_ncc", "illumination_accepted")
+QUALITY_COLUMNS += ("planar_sparse_accepted", "planar_dense_attempted", "planar_visible_refit",
+                    "planar_original_features", "planar_inliers", "planar_support_fraction",
+                    "planar_center_sigma_px", "planar_center_visibility", "planar_full_ncc",
+                    "planar_visible_ncc", "planar_support_cells", "planar_pose_reliable",
+                    "planar_pose_reason", "planar_dense_rejected_reason")
+QUALITY_SCHEMA_VERSION = 11
 
 
 def file_digest(path):
@@ -76,8 +89,23 @@ def archive_files(paths, identity, *, category="rgb_points"):
 
 def export_tracks(video, points, frame, output, tracker, *, batch_size,
                   max_frames=None, source=None, provenance=None, progress=None,
-                  cancel=None, signature=None, patch_regions=None, point_ids=None, reacquire_seconds=0.5):
+                  cancel=None, signature=None, patch_regions=None, point_ids=None, reacquire_seconds=0.5, point_frames=None):
     """Single implementation for manual CLI, GUI and headless saved-reference jobs."""
+    from video_annotation.common.gpu_lifecycle import model_lease
+    # Keep the recurrent stream leased across all chunks and later-start groups.
+    # CPU/fake adapters remain independent of Torch and the optional model API.
+    lease = model_lease(tracker) if hasattr(tracker, '_release_gpu_model') else nullcontext()
+    with lease:
+        return _export_tracks(video, points, frame, output, tracker, batch_size=batch_size,
+            max_frames=max_frames, source=source, provenance=provenance, progress=progress,
+            cancel=cancel, signature=signature, patch_regions=patch_regions, point_ids=point_ids,
+            reacquire_seconds=reacquire_seconds, point_frames=point_frames)
+
+
+def _export_tracks(video, points, frame, output, tracker, *, batch_size,
+                   max_frames=None, source=None, provenance=None, progress=None,
+                   cancel=None, signature=None, patch_regions=None, point_ids=None,
+                   reacquire_seconds=0.5, point_frames=None):
     output, video = track_paths(output, video)
     source = source or probe_video(video)[0]
     expected = source["number_of_frames"] - frame
@@ -92,8 +120,20 @@ def export_tracks(video, points, frame, output, tracker, *, batch_size,
                 for identity in point_ids)):
         raise ValueError("point IDs must be distinct nonnegative integers, one per query")
     point_ids = list(map(int, point_ids))
-    from .lifecycle import TrackLifecycle, trim_terminal_rows
-    lifecycle = TrackLifecycle(point_ids, source['fps'], reacquire_seconds)
+    point_frames = [frame] * len(points) if point_frames is None else list(point_frames)
+    if (len(point_frames) != len(points) or any(isinstance(f, bool) or not isinstance(f, (int, np.integer))
+            or not frame <= f < frame + expected for f in point_frames) or min(point_frames) != frame):
+        raise ValueError('Each point start must lie inside the requested source interval; increase max_frames for later queries')
+    point_frames = list(map(int, point_frames))
+    if len(set(point_frames)) > 1:
+        return _export_grouped_tracks(video, points, point_frames, output, tracker,
+            batch_size=batch_size, max_frames=expected, source=source, provenance=provenance,
+            progress=progress, cancel=cancel, signature=signature, patch_regions=patch_regions,
+            point_ids=point_ids, reacquire_seconds=reacquire_seconds)
+    from .lifecycle import TrackLifecycle, resolve_point_modes, storage_end_frames, trim_terminal_rows
+    name = getattr(tracker, 'name', 'tapnextpp')
+    modes = resolve_point_modes({'point_ids': point_ids}, backend=name)
+    lifecycle = TrackLifecycle(point_ids, source['fps'], reacquire_seconds, point_modes=modes)
     check_cancel(cancel)
     tracker.reset()
     if hasattr(tracker, "set_stream_timing"):
@@ -105,7 +145,6 @@ def export_tracks(video, points, frame, output, tracker, *, batch_size,
     temporary = output.with_name(f".{output.name}.{uuid4().hex}.partial")
     sidecar = output.with_suffix(".json")
     temporary_metadata = temporary.with_name(temporary.name + ".json")
-    name = getattr(tracker, "name", "tapnextpp")
     classical = name != "tapnextpp"
     score_column = "quality_score" if classical else "visibility_logit"
     quality = output.with_name(output.stem + ".quality.csv") if classical else None
@@ -123,7 +162,7 @@ def export_tracks(video, points, frame, output, tracker, *, batch_size,
             f = stack.enter_context(temporary.open("w", newline=""))
             writer = csv.writer(f)
             writer.writerow(["frame", "point_id", "x", "y", "visible", score_column,
-                             *(POSE_COLUMNS if classical else ())])
+                             *(POSE_COLUMNS if classical else ('native_visible', 'raw_x', 'raw_y'))])
             quality_writer = None
             if classical:
                 qf = stack.enter_context(temporary_quality.open("w", newline=""))
@@ -140,11 +179,12 @@ def export_tracks(video, points, frame, output, tracker, *, batch_size,
                 inside = np.all((xy >= 0) & (xy < [source['width'], source['height']]), axis=-1)
                 accepted = np.array([lifecycle.step(frame + processed + i, native_valid[i] & inside[i])
                                      for i in range(len(batch))])
-                logits = np.where(accepted, logits, -np.maximum(np.abs(logits), 1e-12))
+                if classical:
+                    logits = np.where(accepted, logits, -np.maximum(np.abs(logits), 1e-12))
                 if processed == 0:
-                    initial_valid = int(np.count_nonzero(logits[0] > 0))
-                final_valid = int(np.count_nonzero(logits[-1] > 0))
-                valid_rows += int(np.count_nonzero(logits > 0))
+                    initial_valid = int(np.count_nonzero(accepted[0]))
+                final_valid = int(np.count_nonzero(accepted[-1]))
+                valid_rows += int(np.count_nonzero(accepted))
                 diagnostic_rows = {}
                 if quality_writer:
                     diagnostics = tracker.last_diagnostics
@@ -209,8 +249,9 @@ def export_tracks(video, points, frame, output, tracker, *, batch_size,
                     for point in range(xy.shape[1]):
                         row = diagnostic_rows.get((i, point), {})
                         writer.writerow([frame + processed + i, point_ids[point], *xy[i, point],
-                                         int(logits[i, point] > 0), float(logits[i, point]),
-                                         *(row.get(key) for key in POSE_COLUMNS if classical)])
+                                         int(accepted[i, point]), float(logits[i, point]),
+                                         *((row.get(key) for key in POSE_COLUMNS) if classical else
+                                           (int(native_valid[i, point]), *xy[i, point]))])
                 processed += len(batch)
                 for key in times:
                     times[key] += timing[key]
@@ -221,13 +262,13 @@ def export_tracks(video, points, frame, output, tracker, *, batch_size,
             raise ValueError(f"decoded {processed} of {expected} expected frames; output not replaced")
         check_cancel(cancel)
         policy = lifecycle.metadata()
-        saved_rows, _, _ = trim_terminal_rows(temporary, policy['point_end_frames'])
+        saved_rows, _, _ = trim_terminal_rows(temporary, storage_end_frames(policy))
         if temporary_quality:
             _, anchor_checks, motion_models = trim_terminal_rows(temporary_quality, policy['point_end_frames'])
         metadata = {
             "schema_version": 1, "kind": "rgb_point_tracks", "tracker": name,
             "source_video": os.path.relpath(video, output.parent), "tracks": output.name,
-            "coordinate_space": DISPLAY_COORDINATE_SPACE, "query_frame": frame,
+            "coordinate_space": DISPLAY_COORDINATE_SPACE, "query_frame": frame, "query_frames": point_frames,
             "video_geometry_version": VIDEO_GEOMETRY_VERSION,
             "display_rotation_degrees": display_rotation(source),
             "query_points_xy": np.asarray(points).tolist(), "point_ids": point_ids,
@@ -239,28 +280,28 @@ def export_tracks(video, points, frame, output, tracker, *, batch_size,
             "tracks_bytes": temporary.stat().st_size,
             "track_policy": policy, "point_rows": saved_rows,
         }
+        if patch_regions is not None:
+            radii, masks = patch_regions
+            metadata["query_patches"] = []
+            for radius, mask in zip(radii, masks):
+                patch = {"radius": int(radius)}
+                if mask is not None:
+                    import cv2
+                    digest = hashlib.sha256(mask.tobytes()).hexdigest()
+                    relative = Path("reference_masks")/(digest[:20]+".png")
+                    target = output.parent/relative
+                    target.parent.mkdir(exist_ok=True)
+                    if not target.exists():
+                        pending = target.with_name("."+target.stem+".partial.png")
+                        if not cv2.imwrite(str(pending), mask.astype(np.uint8)*255):
+                            raise OSError("Could not retain point reference mask")
+                        pending.replace(target)
+                    patch.update(mask=str(relative), mask_pixels_sha256=digest)
+                metadata["query_patches"].append(patch)
+            metadata["patch_support"] = "query circle intersected with optional reference foreground; source/displayed pixels"
         if classical:
             if hasattr(tracker, "patch_regions_used"):
                 metadata["patch_regions_used"] = tracker.patch_regions_used
-            if patch_regions is not None:
-                radii, masks = patch_regions
-                metadata["query_patches"] = []
-                for radius, mask in zip(radii, masks):
-                    patch = {"radius": int(radius)}
-                    if mask is not None:
-                        import cv2
-                        digest = hashlib.sha256(mask.tobytes()).hexdigest()
-                        relative = Path("reference_masks")/(digest[:20]+".png")
-                        target = output.parent/relative
-                        target.parent.mkdir(exist_ok=True)
-                        if not target.exists():
-                            pending = target.with_name("."+target.stem+".partial.png")
-                            if not cv2.imwrite(str(pending), mask.astype(np.uint8)*255):
-                                raise OSError("Could not retain point reference mask")
-                            pending.replace(target)
-                        patch.update(mask=str(relative), mask_pixels_sha256=digest)
-                    metadata["query_patches"].append(patch)
-                metadata["patch_support"] = "query circle intersected with optional reference foreground; source/displayed pixels"
             metadata.update(algorithm=provenance, score_column=score_column,
                 score_kind=tracker.score_kind, quality_file=quality.name,
                 quality_bytes=temporary_quality.stat().st_size,
@@ -282,19 +323,24 @@ def export_tracks(video, points, frame, output, tracker, *, batch_size,
                 "first_failures": first_failures}
         else:
             metadata.update(resolution=tracker.resolution, precision=tracker.precision,
-                model=provenance, visibility="native logit > 0 and bounded reacquisition accepted; terminal tails absent; logits are not calibrated confidence")
-        smoothing_seconds = getattr(getattr(tracker, "config", None), "output_smoothing_seconds", 0.)
+                model=provenance, visibility="visible means native logit > 0 and center inside source; later reappearances retained; native_visible/logit and raw centers retained for all requested frames; logits are not calibrated confidence")
+        # Postprocess only the completed, lifetime-trimmed export. Filtered
+        # centers must never feed the recurrent model or bridge lost intervals.
+        smoothing_seconds = (getattr(tracker, "smoothing_seconds", .1) if not classical else
+                             getattr(getattr(tracker, "config", None), "output_smoothing_seconds", 0.))
         if smoothing_seconds:
             from .smoothing import smooth_csv
             smooth_csv(temporary, metadata, smoothing_seconds)
         if signature is not None:
             metadata["input_signature"] = signature
         write_json(temporary_metadata, metadata)
+        check_cancel(cancel)
         archive_files([output, sidecar, *([quality] if quality else [])], sequence_id(video))
         temporary.replace(output)
         if temporary_quality:
             temporary_quality.replace(quality)
         temporary_metadata.replace(sidecar)
+        completed_environment = tracker.environment()
     finally:
         temporary.unlink(missing_ok=True)
         temporary_metadata.unlink(missing_ok=True)
@@ -302,16 +348,166 @@ def export_tracks(video, points, frame, output, tracker, *, batch_size,
             temporary_quality.unlink(missing_ok=True)
         tracker.reset()
     elapsed = time.perf_counter() - begin
-    result = {**tracker.environment(), **times, "frames": processed,
+    result = {**completed_environment, **times, "frames": processed,
               "wall_seconds": elapsed, "wall_fps": processed / elapsed, "output": str(output)}
     if classical:
         result["quality_summary"] = metadata["quality_summary"]
     return result
 
 
+def _export_grouped_tracks(video, points, starts, output, tracker, *, batch_size, max_frames,
+                           source, provenance, progress, cancel, signature, patch_regions,
+                           point_ids, reacquire_seconds):
+    """Reuse one loaded model, initializing independent queries at each source start.
+
+    Group files stay data-local until a streaming merge succeeds; no extrapolated
+    rows are invented before an object's reference frame.
+    """
+    output.parent.mkdir(parents=True, exist_ok=True)
+    begin = time.perf_counter()
+    first, stop = min(starts), min(starts) + max_frames
+    point_index = {identity: index for index, identity in enumerate(point_ids)}
+    results, metadatas, paths = [], [], []
+    with tempfile.TemporaryDirectory(prefix='.point-starts-', dir=output.parent) as directory:
+        directory = Path(directory)
+        for start in sorted(set(starts)):
+            check_cancel(cancel)
+            indices = [i for i, value in enumerate(starts) if value == start]
+            regions = None if patch_regions is None else tuple([[values[i] for i in indices] for values in patch_regions])
+            path = directory / f'group_{start}.csv'
+            if progress:
+                progress(f'Reference frame {start}: tracking {len(indices)} point(s)')
+            result = export_tracks(video, [points[i] for i in indices], start, path, tracker,
+                batch_size=batch_size, max_frames=stop-start, source=source, provenance=provenance,
+                progress=progress, cancel=cancel, patch_regions=regions,
+                point_ids=[point_ids[i] for i in indices], reacquire_seconds=reacquire_seconds)
+            results.append(result)
+            paths.append(path)
+            metadatas.append(json.loads(path.with_suffix('.json').read_text()))
+        metadata = dict(metadatas[0])
+        policy = dict(metadata['track_policy'])
+        policy['point_end_frames'] = {identity: end for item in metadatas
+                                     for identity, end in item['track_policy']['point_end_frames'].items()}
+        policy['point_start_frames'] = {str(identity): start for identity, start in zip(point_ids, starts)}
+        from .lifecycle import resolve_point_modes, storage_end_frames
+        policy['point_modes'] = {identity: mode for item in metadatas
+                                 for identity, mode in resolve_point_modes(item).items()}
+        if 'retain_native' in policy['point_modes'].values():
+            policy['version'] = 2
+            policy['point_storage_end_frames'] = {identity: end for item in metadatas
+                for identity, end in storage_end_frames(item['track_policy']).items()}
+        if 'trajectory_smoothing' in metadata:
+            metadata['trajectory_smoothing'] = dict(metadata['trajectory_smoothing'],
+                changed_centers=sum(item.get('trajectory_smoothing', {}).get('changed_centers', 0)
+                                    for item in metadatas))
+        metadata.update(source_video=os.path.relpath(video, output.parent), tracks=output.name,
+                        query_frame=first, query_frames=starts, point_ids=point_ids,
+                        query_points_xy=np.asarray(points).tolist(), frames=stop-first,
+                        track_policy=policy, temporal_query_groups=len(paths))
+        if 'query_patches' in metadata:
+            patches = [None] * len(point_ids)
+            for path, item in zip(paths, metadatas):
+                for identity, patch in zip(item['point_ids'], item['query_patches']):
+                    patch = dict(patch)
+                    if patch.get('mask'):
+                        source_mask = path.parent / patch['mask']
+                        destination = output.parent / patch['mask']
+                        destination.parent.mkdir(parents=True, exist_ok=True)
+                        if not destination.exists():
+                            shutil.copyfile(source_mask, destination)
+                    patches[point_index[identity]] = patch
+            metadata['query_patches'] = patches
+        if 'patch_regions_used' in metadata:
+            used = dict(metadata['patch_regions_used'])
+            for key in ('radii', 'foreground_masks', 'support_pixels'):
+                values = [None] * len(point_ids)
+                for item in metadatas:
+                    for identity, value in zip(item['point_ids'], item['patch_regions_used'][key]):
+                        values[point_index[identity]] = value
+                used[key] = values
+            metadata['patch_regions_used'] = used
+        if signature is not None:
+            metadata['input_signature'] = signature
+        else:
+            metadata.pop('input_signature', None)
+        temporary = directory / 'merged.csv'
+        valid_rows, initial_valid, final_valid = 0, 0, 0
+        def merge_csv(inputs, target):
+            with ExitStack() as stack:
+                readers = [csv.DictReader(stack.enter_context(path.open(newline=''))) for path in inputs]
+                writer = csv.DictWriter(stack.enter_context(target.open('w', newline='')), fieldnames=readers[0].fieldnames)
+                writer.writeheader()
+                count = valid = initial = final = 0
+                for row in heapq.merge(*readers, key=lambda row: (int(row['frame']), int(row['point_id']))):
+                    writer.writerow(row)
+                    count += 1
+                    good = row.get('visible', row.get('valid')) == '1'
+                    valid += good
+                    initial += good and int(row['frame']) == starts[point_index[int(row['point_id'])]]
+                    final += good and int(row['frame']) == stop-1
+                return count, valid, initial, final
+        rows, valid_rows, initial_valid, final_valid = merge_csv(paths, temporary)
+        metadata.update(point_rows=rows, tracks_bytes=temporary.stat().st_size)
+        quality = output.with_name(output.stem + '.quality.csv') if 'quality_file' in metadata else None
+        temporary_quality = directory / 'merged.quality.csv'
+        if quality:
+            merge_csv([path.parent/item['quality_file'] for path, item in zip(paths, metadatas)], temporary_quality)
+            checks, models = Counter(), Counter()
+            failures = {}
+            for item in metadatas:
+                summary = item['quality_summary']
+                checks.update(summary['registration_checks'])
+                models.update(summary['valid_rows_by_motion_model'])
+                failures.update(summary['first_failures'])
+            metadata.update(quality_file=quality.name, quality_bytes=temporary_quality.stat().st_size,
+                            quality_sha256=file_digest(temporary_quality), quality_summary={
+                                'valid_point_rows': valid_rows, 'total_point_rows': rows,
+                                'valid_fraction': valid_rows / rows if rows else 0.,
+                                'initial_valid_points': initial_valid, 'final_valid_points': final_valid,
+                                'registration_checks': dict(checks), 'valid_rows_by_motion_model': dict(models),
+                                'first_failures': failures})
+        check_cancel(cancel)
+        sidecar = output.with_suffix('.json')
+        pending_metadata = directory / 'merged.json'
+        write_json(pending_metadata, metadata)
+        archive_files([output, sidecar, *([quality] if quality else [])], sequence_id(video))
+        temporary.replace(output)
+        if quality:
+            temporary_quality.replace(quality)
+        pending_metadata.replace(sidecar)
+    elapsed = time.perf_counter() - begin
+    result = {**tracker.environment(), 'frames': stop-first, 'wall_seconds': elapsed,
+              'wall_fps': (stop-first)/elapsed, 'output': str(output), 'temporal_query_groups': len(paths)}
+    acceleration = [group['candidate_correlation'] for group in results
+                    if 'candidate_correlation' in group]
+    if acceleration:
+        used = next((group for group in acceleration
+                     if group['gpu_batches'] or group.get('gpu_fit_calls')), acceleration[0])
+        result['candidate_correlation'] = {
+            **used,
+            'gpu_batches': sum(group['gpu_batches'] for group in acceleration),
+            'gpu_frames': sum(group['gpu_frames'] for group in acceleration),
+            'fallback': next((group['fallback'] for group in acceleration if group['fallback']), None),
+        }
+        for key in ('frame_uploads', 'pyramid_uploads', 'score_batches', 'illumination_batches',
+                    'gpu_fit_calls', 'fit_search_calls', 'fit_search_candidates'):
+            if any(key in group for group in acceleration):
+                result['candidate_correlation'][key] = sum(group.get(key, 0) for group in acceleration)
+        fitting = [group['fitting'] for group in acceleration if 'fitting' in group]
+        if fitting:
+            result['candidate_correlation']['fitting'] = dict(fitting[0])
+            for key in ('fit_batches', 'fit_seeds', 'graph_captures'):
+                if any(key in group for group in fitting):
+                    result['candidate_correlation']['fitting'][key] = sum(group.get(key, 0) for group in fitting)
+    for key in ('preprocessing_seconds', 'inference_seconds', 'transfer_seconds'):
+        result[key] = sum(group[key] for group in results)
+    if quality:
+        result['quality_summary'] = metadata['quality_summary']
+    return result
+
+
 def artifact_paths(video, backend="tapnextpp", *, motion_model="similarity"):
-    from .annotations import source_key
-    identity = source_key(video)
+    identity = video_key(video)
     if backend not in BACKENDS:
         raise ValueError(f"unknown point tracker: {backend}")
     if motion_model not in ("similarity", "affine", "homography", "adaptive"):
@@ -332,11 +528,13 @@ class Processor:
     def __init__(self, *, repo=None, checkpoint=None, resolution=512, device="cuda",
                  precision="auto", compile_model=False, threads=8, batch_size=None,
                  max_frames=None, tracker_factory=Tracker, backend="tapnextpp", backend_options=None,
-                 source_root=None, reacquire_seconds=0.5):
+                 source_root=None, reacquire_seconds=0.5, smoothing_seconds=0.1):
         from .lifecycle import validate_reacquire_seconds
+        from .smoothing import validate_window
         self.reacquire_seconds = validate_reacquire_seconds(reacquire_seconds)
         self.options = dict(resolution=resolution, device=device, precision=precision,
-                            compile_model=compile_model, threads=threads)
+                            compile_model=compile_model, threads=threads,
+                            smoothing_seconds=validate_window(smoothing_seconds))
         if repo is not None:
             self.options["repo"] = repo
         if checkpoint is not None:
@@ -355,12 +553,17 @@ class Processor:
         canonical = validate_backend_options(name, options)
         if self.backend == name and canonical == self.backend_options:
             return
-        if getattr(self, "tracker", None) is not None:
-            self.tracker.reset()
+        self.close()
         self.backend, self.backend_options = name, canonical
         self.batch_size = self._requested_batch_size or (32 if name == "tapnextpp" and self.options["resolution"] == 256 else 1)
         self.tracker = self.provenance = None
         self.loaded_identity = None
+
+    def close(self):
+        """Release the runtime, not saved predictions or processor settings."""
+        tracker = getattr(self, 'tracker', None)
+        self.tracker = self.provenance = self.loaded_identity = None
+        close_tracker(tracker)
 
     def set_runtime_options(self, tap_options=None, *, batch_size=..., max_frames=..., reacquire_seconds=...):
         """Configure idle runtime settings without loading either tracking model."""
@@ -370,7 +573,8 @@ class Processor:
         window = self.reacquire_seconds if reacquire_seconds is ... else validate_reacquire_seconds(reacquire_seconds)
         updated = dict(self.options)
         if tap_options is not None:
-            allowed = {"repo", "checkpoint", "resolution", "device", "precision", "compile_model", "threads"}
+            allowed = {"repo", "checkpoint", "resolution", "device", "precision", "compile_model", "threads",
+                       "smoothing_seconds"}
             if not isinstance(tap_options, dict) or set(tap_options)-allowed:
                 raise ValueError("unknown TAPNext++ runtime option")
             for key, value in tap_options.items():
@@ -381,6 +585,8 @@ class Processor:
                         updated[key] = Path(value).expanduser().resolve()
                 else:
                     updated[key] = value
+        from .smoothing import validate_window
+        updated['smoothing_seconds'] = validate_window(updated['smoothing_seconds'])
         if updated["resolution"] not in (256, 512) or isinstance(updated["resolution"], bool):
             raise ValueError("TAPNext++ resolution must be 256 or 512")
         if updated["precision"] not in ("auto", "none", "float16", "bfloat16"):
@@ -396,8 +602,7 @@ class Processor:
         maximum = self.max_frames if max_frames is ... else max_frames
         changed = updated != self.options or requested != self._requested_batch_size or maximum != self.max_frames
         if changed and getattr(self, "tracker", None) is not None:
-            self.tracker.reset()
-            self.tracker = self.provenance = self.loaded_identity = None
+            self.close()
         self.options, self._requested_batch_size, self.max_frames = updated, requested, maximum
         self.reacquire_seconds = window
         self.batch_size = requested or (32 if self.backend == "tapnextpp" and updated["resolution"] == 256 else 1)
@@ -425,14 +630,13 @@ class Processor:
         s = checkpoint.stat() if checkpoint.is_file() else None
         return [revision.stdout.strip(), hashlib.sha256(diff.stdout).hexdigest(),
                 [s.st_size, s.st_mtime_ns] if s else None,
-                file_digest(Path(__file__).with_name('lifecycle.py'))]
+                file_digest(Path(__file__).with_name('lifecycle.py')),
+                file_digest(Path(__file__).with_name('smoothing.py')),
+                'tap-export-sg2-v1']
 
     def signature(self, video, reference, identity=None):
         from .regions import reference_fingerprint
-        if self.backend == "tapnextpp":
-            reference = {key: value for key, value in reference.items() if key != "patches"}
-        else:
-            reference = reference_fingerprint(reference, video)
+        reference = reference_fingerprint(reference, video)
         if self.backend != "tapnextpp":
             stat = video.stat()
             payload = {"version": VIDEO_GEOMETRY_VERSION, "backend": self.backend,
@@ -457,28 +661,35 @@ class Processor:
         return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
     def _patch_regions(self, reference, video):
-        if self.backend == "tapnextpp" or "patches" not in reference:
+        if "patches" not in reference:
             return None
         from .regions import load_patch_regions
         return load_patch_regions(reference, video, self.backend_options.get("patch_radius", 32))
 
     def process(self, video, reference=None, *, overlay=False, force=False,
-                overlay_fps=None, max_width=1280, progress=None, cancel=None, render_options=None):
+                overlay_fps=None, max_width=1280, progress=None, cancel=None, render_options=None,
+                output_paths=None):
         if self._processing:
             raise ValueError("a point-tracking job is already running")
         self._processing = True
         try:
             return self._process(video, reference, overlay=overlay, force=force,
                 overlay_fps=overlay_fps, max_width=max_width, progress=progress, cancel=cancel,
-                render_options=render_options)
+                render_options=render_options, output_paths=output_paths)
+        except BaseException:
+            self.close()
+            raise
         finally:
             self._processing = False
 
     def paths_for(self, video):
+        if self.backend == 'ostrack':
+            from .ostrack import paths_for
+            return paths_for(video,self.backend_options)
         model = self.backend_options.get('motion_model', 'similarity')
         if self.backend == 'tapnextpp':
             return artifact_paths(video)
-        if model == 'similarity':
+        if self.backend == 'klt' or model == 'similarity':
             return artifact_paths(video, self.backend)
         return artifact_paths(video, self.backend, motion_model=model)
 
@@ -490,6 +701,11 @@ class Processor:
         Rendering does not initialize the tracker or invalidate existing tracks
         just because inference settings have since changed.
         """
+        if self.backend == 'ostrack':
+            from .ostrack import Processor as BoxProcessor
+            return BoxProcessor(self.backend_options, max_frames=self.max_frames).process_all(videos,
+                mode=mode, overlay_fps=overlay_fps, max_width=max_width, progress=progress, cancel=cancel,
+                force=force, render_options=render_options, corrected_name=corrected_name)
         if mode not in ('track', 'render', 'both'):
             raise ValueError('Batch mode must be track, render or both')
         if self._processing:
@@ -532,24 +748,28 @@ class Processor:
                 results.append({'video': str(video), **result})
             return {'output': f'{len(results)} videos completed; {len(skipped)} skipped',
                     'results': results, 'skipped': skipped}
+        except BaseException:
+            self.close()
+            raise
         finally:
             self._processing = False
 
     def _process(self, video, reference=None, *, overlay=False, force=False,
-                 overlay_fps=None, max_width=1280, progress=None, cancel=None, render_options=None):
+                 overlay_fps=None, max_width=1280, progress=None, cancel=None, render_options=None,
+                 output_paths=None):
+        if self.backend == 'ostrack':
+            from .ostrack import Processor as BoxProcessor
+            return BoxProcessor(self.backend_options, max_frames=self.max_frames).process(video, reference,
+                overlay=overlay, force=force, overlay_fps=overlay_fps, max_width=max_width,
+                progress=progress, cancel=cancel, render_options=render_options)
         video = contained_path(video, "data")
         check_cancel(cancel)
         source = probe_video(video)[0]
         reference = (read_reference(video, source["width"], source["height"], source=source, source_root=self.source_root) if reference is None
                      else validate_reference(reference, video, source["width"], source["height"], source=source))
-        if len(set(reference.get('point_frames', ()))) > 1:
-            from inspect import signature as callable_signature
-            if 'point_frames' not in callable_signature(export_tracks).parameters:
-                raise ValueError('These points start on different frames. Tracking them together requires a '
-                                 'multi-frame predictor. Saved tracks can be reviewed or rendered in Batch render.')
         if reference["frame"] >= source["number_of_frames"]:
             raise ValueError("saved reference frame is outside the source video")
-        paths = self.paths_for(video)
+        paths = output_paths or self.paths_for(video)
         identity = self.runtime_identity()
         if self.tracker is not None and identity != self.loaded_identity:
             raise ValueError("tracker source/configuration/checkpoint changed during this session; restart the command before processing")
@@ -616,7 +836,11 @@ class Processor:
                              else f"Initializing {self.backend} on CPU…")
                 tracker = (self.factory(**self.options) if self.backend == "tapnextpp"
                            else make_tracker(self.backend, self.backend_options))
-                provenance = tracker.provenance()
+                try:
+                    provenance = tracker.provenance()
+                except BaseException:
+                    close_tracker(tracker)
+                    raise
                 self.tracker, self.provenance = tracker, provenance
                 self.loaded_identity = identity
             check_cancel(cancel)
@@ -625,9 +849,20 @@ class Processor:
                           max_frames=self.max_frames, source=source, provenance=self.provenance,
                           progress=progress, cancel=cancel, signature=signature,
                           patch_regions=self._patch_regions(reference, video), point_ids=reference.get("point_ids"),
-                          reacquire_seconds=self.reacquire_seconds))
+                          reacquire_seconds=self.reacquire_seconds, point_frames=reference.get("point_frames")))
         elif progress:
             progress(f"Reusing matching tracks: {video.name}")
+        # Human categories describe the stable queries, independently of model.
+        # Keep them with ordinary exports too, for review and downstream scoring.
+        if metadata_file.is_file():
+            from .point_categories import normalize_point_labels
+            labels = normalize_point_labels(reference.get('point_labels'), len(reference['points_xy']))
+            metadata = json.loads(metadata_file.read_text())
+            if metadata.get('point_labels') != labels or output_paths is not None:
+                if output_paths is not None:
+                    metadata['model_category'] = labels[0]['category']
+                metadata['point_labels'] = labels
+                write_json(metadata_file, metadata)
         if overlay:
             from .render import render_tracks
             result["overlay"] = render_tracks(paths["tracks"], paths["overlay"],

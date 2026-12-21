@@ -1,13 +1,15 @@
 """Bounded config/batch/controller smoke checks; no inference or GUI needed."""
 from dataclasses import fields
+import json
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 
-from video_annotation.rgb_tracking.__main__ import parser, resolve_session_args, tracking_configuration
+from video_annotation.rgb_tracking.__main__ import (parser, rendering_configuration,
+                                                   resolve_session_args, tracking_configuration)
 from video_annotation.rgb_tracking.annotations import PointController, reference_path
 from video_annotation.rgb_tracking.klt import KLTConfig
 from video_annotation.rgb_tracking.session import (PARAMETER_HELP, apply_settings, load_settings,
@@ -22,7 +24,9 @@ class PointSessionSmokeTests(unittest.TestCase):
             processor = Processor(backend='klt-template', backend_options={
                 'motion_model': 'adaptive', 'max_keyframes': 7, 'threads': 2}, max_frames=99, reacquire_seconds=.25)
             value = settings_snapshot(processor, source_dir=ROOT/'data/videos/rgb',
-                                      frame=4, recursive=False, overlay_fps=120, max_width=960)
+                                      frame=4, recursive=False, overlay_fps=120, max_width=960,
+                                      render_options={'preset':'fast', 'category_videos':False,
+                                                      'physical_point_radius':3, 'object_alpha':.5})
             path = save_settings(Path(directory)/'session.json', value)
             restored = Processor(backend='klt')
             loaded = apply_settings(restored, load_settings(path))
@@ -30,7 +34,9 @@ class PointSessionSmokeTests(unittest.TestCase):
             self.assertEqual(restored.max_frames, 99)
             self.assertEqual(restored.reacquire_seconds, .25)
             self.assertEqual(loaded['frame'], 4)
-            argv = ['process', '--config', str(path), '--max-frames', '12', '--overlay-fps', '60']
+            self.assertEqual(loaded['render_options'], value['render_options'])
+            argv = ['process', '--config', str(path), '--max-frames', '12', '--overlay-fps', '60',
+                    '--category-videos', '--object-line-width', '2']
             args = parser().parse_args(argv)
             resolve_session_args(args, argv)
             options, _ = tracking_configuration(args)
@@ -39,11 +45,81 @@ class PointSessionSmokeTests(unittest.TestCase):
             self.assertEqual((args.max_frames, args.overlay_fps, args.no_recursive), (12, 60, True))
             self.assertEqual(args.source_dir, 'data/videos/rgb')
             self.assertEqual(args.reacquire_seconds, .25)
+            rendering = rendering_configuration(args)
+            self.assertEqual(rendering['preset'], 'fast')
+            self.assertIs(rendering['category_videos'], True)
+            self.assertEqual(rendering['physical_point_radius'], 3)
+            self.assertEqual(rendering['object_line_width'], 2)
+            self.assertEqual(rendering['object_alpha'], .5)
             self.assertTrue({field.name for field in fields(KLTConfig)} <= set(PARAMETER_HELP))
             prior = restored.backend_options.copy()
             with self.assertRaises(ValueError):
                 apply_settings(restored, {**loaded, 'max_width': 0})
             self.assertEqual(restored.backend_options, prior)
+
+    def test_render_defaults_and_explicit_source_fps(self):
+        for argv, field in ((['annotate'], 'overlay_fps'), (['process'], 'overlay_fps'),
+                            (['render', '--tracks', 'tracks.json', '--output', 'points.mp4'], 'fps'),
+                            (['render-named'], 'fps')):
+            args = parser().parse_args(argv)
+            self.assertEqual(getattr(args, field), 120)
+            options = rendering_configuration(args)
+            self.assertEqual(options['preset'], 'ultrafast')
+            self.assertIs(options['category_videos'], True)
+            self.assertIs(options['source_resolution'], True)
+            self.assertIs(options['fast_decode'], True)
+            args = parser().parse_args([*argv, '--'+field.replace('_', '-'), 'source'])
+            self.assertIsNone(getattr(args, field))
+        processor = Processor(backend='klt-template')
+        self.assertEqual(settings_snapshot(processor)['overlay_fps'], 120)
+        with tempfile.TemporaryDirectory(dir=ROOT/'outputs') as folder:
+            value = settings_snapshot(processor, overlay_fps=None, render_options={'preset':'slow'})
+            path = save_settings(Path(folder)/'source-fps.json', value)
+            loaded = load_settings(path)
+            self.assertIsNone(loaded['overlay_fps'])
+            self.assertEqual(loaded['render_options']['preset'], 'slow')
+
+    def test_gui_current_saved_render_captures_fields_without_saving_or_inference(self):
+        from types import SimpleNamespace
+        from video_annotation.rgb_tracking.labeler import PointLabeler
+        from video_annotation.rgb_tracking.render_options import normalize_render_options
+        with tempfile.TemporaryDirectory(dir=ROOT/'data') as directory:
+            folder = Path(directory)
+            video = folder/'current.mp4'; video.touch()
+            tracks = folder/'tracks.json'; tracks.write_text('{}')
+            output = ROOT/'outputs/test-current-render.mp4'
+            processor = Processor(backend='klt-template')
+            view = PointLabeler.__new__(PointLabeler)
+            view.processor = processor
+            view.controller = SimpleNamespace(busy=False, dirty=True, video=video,
+                save=Mock(side_effect=AssertionError('render must not save point edits')))
+            view.overlay_fps, view.max_width = 30, 320
+            view.render_options = normalize_render_options()
+            pending = dict(view.render_options, preset='slow', category_videos=False,
+                           physical_point_radius='4', object_alpha='.6', overlay_fps='90', max_width='1920')
+            view.render_variables = {key:Mock(get=Mock(return_value=value)) for key,value in pending.items()}
+            view.sync_render_settings = Mock()
+            view.select_motion = Mock(side_effect=AssertionError('render must not apply tracking settings'))
+            view.capture_category_settings = lambda: {'enabled':False}
+            view.processing_videos = Mock(side_effect=AssertionError('current render must not use the batch queue'))
+            view.review = None
+            view.cancel = SimpleNamespace(is_set=lambda:False)
+            view.events = SimpleNamespace(put=Mock())
+            view._launch_job = lambda function, **kwargs:function()
+            with patch.object(processor, 'paths_for', return_value={'tracks':tracks, 'overlay':output}), \
+                 patch.object(processor, '_process', side_effect=AssertionError('render must not track')), \
+                 patch('video_annotation.rgb_tracking.render.render_tracks', return_value={}) as render:
+                view.render_current_saved()
+            self.assertEqual(render.call_args.args, (tracks, output))
+            self.assertEqual(render.call_args.kwargs['fps'], 90)
+            self.assertEqual(render.call_args.kwargs['max_width'], 1920)
+            self.assertEqual(render.call_args.kwargs['render_options']['physical_point_radius'], 4)
+            self.assertEqual(render.call_args.kwargs['render_options']['object_alpha'], .6)
+            self.assertIs(render.call_args.kwargs['render_options']['category_videos'], False)
+            self.assertEqual(view.controller.video, video)
+            self.assertTrue(view.controller.dirty)
+            view.controller.save.assert_not_called()
+            self.assertIsNone(processor.tracker)
 
     def test_plain_tracker_preset_load_preserves_gui_defaults_and_validates_atomically(self):
         import json
@@ -123,7 +199,12 @@ class PointSessionSmokeTests(unittest.TestCase):
                 track.assert_not_called()
                 self.assertEqual(render.call_args.kwargs['fps'], 120)
                 self.assertIsNone(processor.tracker)
-                video.with_name(video.name+'.points.json').write_text('{}')
+                # A readable legacy reference is still a valid batch input;
+                # source-owned lookup inspects labels to detect conflicting histories.
+                legacy = video.with_name(video.name+'.points.json')
+                legacy.write_text(json.dumps({'source':video.name, 'frame':0,
+                                              'point_ids':[0], 'points_xy':[[12.,13.]]}))
+                self.assertEqual(reference_path(video, source_root=folder), legacy)
                 track.return_value = {'output': 'tracked'}
                 result = processor.process_all([video, unlabeled], mode='both')
                 self.assertEqual(len(result['results']), 1)

@@ -28,6 +28,26 @@ def values():
 
 
 class PointPoseGuiTests(unittest.TestCase):
+    def test_render_batch_respects_queue_and_ignores_fitting_fields(self):
+        tab = PoseRefinementTab.__new__(PoseRefinementTab)
+        tab.require_idle = Mock()
+        tab.variables = {name:Value(value) for name,value in dict(values(),method='patch_hybrid',
+            interpolate_existing=False,patch_size='not a fit setting').items()}
+        tab.launch_pose_job = Mock()
+        with tempfile.TemporaryDirectory() as directory:
+            folder=Path(directory);first=folder/'first.csv';second=folder/'second.csv'
+            first.touch();second.touch()
+            processor=SimpleNamespace(paths_for=lambda video:{'tracks':folder/(video.stem+'.csv')})
+            tab.owner=SimpleNamespace(processor=processor,processing_videos=lambda:[folder/'second.mp4'],
+                review=None,overlay_fps=120,max_width=640,render_options={})
+            with patch('video_annotation.rgb_tracking.publication.preferred_tracks',side_effect=lambda path,**kw:path):
+                tab.run_batch(render_only=True)
+            call=tab.launch_pose_job.call_args
+            self.assertEqual(call.args[0],second)
+            self.assertEqual(call.kwargs['batch'],[second])
+            self.assertTrue(call.kwargs['render_only'])
+            self.assertNotIn('config',call.args[1])
+
     def test_options_use_correlation_scale_and_validate_before_worker(self):
         result = parse_options(dict(values(), point_ids='7, 42 7', radius='24', max_frames='10'))
         self.assertEqual(result['point_ids'], [7, 42])

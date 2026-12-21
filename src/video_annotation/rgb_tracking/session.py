@@ -106,17 +106,23 @@ PARAMETER_HELP = {
     'keyframe_min_inlier_ratio': 'Minimum local inlier ratio before promoting a keyframe.',
     'threads': 'OpenCV CPU worker threads for KLT; Torch CPU threads for TAPNext++.',
     'repo': 'TAPNext++ source checkout. Leave blank to use the installed default.',
+    'parameters': 'OSTrack parameter set matching the installed experiment configuration and checkpoint.',
+    'conda_env': 'Named conda environment containing OSTrack and its dependencies.',
+    'conda_executable': 'Path to the conda executable. Leave blank to find conda automatically.',
     'checkpoint': 'TAPNext++ checkpoint file. Leave blank for the selected resolution default.',
     'resolution': 'TAPNext++ model input side: 256 or 512 pixels; independent of source coordinates.',
     'device': 'TAPNext++ Torch device, such as cuda or cpu.',
     'precision': 'TAPNext++ arithmetic: auto, none, float16 or bfloat16.',
     'compile_model': 'Experimental TAPNext++ compilation; startup and memory costs can increase.',
+    'smoothing_seconds': 'TAPNext++ post-track degree-2 Savitzky-Golay window in source seconds (default 0.1, at least 5 frames). Zero disables. Preserves raw positions, query/manual anchors, visibility gaps and track endings; does not alter model inputs.',
     'batch_size': 'Consecutive frames per inference call. Blank uses the backend default; does not change source FPS.',
     'max_frames': 'Maximum frames to track after the reference. Blank tracks through the end.',
-    'overlay_fps': 'Overlay viewing FPS only; does not change tracking, frame IDs or alignment. Blank uses source FPS.',
-    'max_width': 'Maximum overlay width in pixels. The source coordinates and stored tracks retain full resolution.',
+    'overlay_fps': 'Overlay viewing FPS only; default 120. Does not change tracking, frame IDs or alignment. Blank uses source FPS.',
+    'max_width': 'Maximum overlay width in pixels when source resolution is disabled in Render settings.',
 }
 
+
+PARAMETER_HELP['center_acceleration_limit'] = ('OSTrack center acceleration limit in source pixels/frame². 0 disables. A violation ends that object before updating native state; guarded results use a separate folder and preserve originals.')
 
 def parameter_help(name):
     return PARAMETER_HELP.get(name, name.replace('_', ' ').capitalize())
@@ -134,13 +140,14 @@ def _normalize(value):
         raise ValueError('Session config must be a JSON object')
     keys = {'kind', 'schema_version', 'source_dir', 'recursive', 'frame', 'tracker',
             'tracker_options', 'tap_options', 'batch_size', 'max_frames', 'overlay_fps', 'max_width',
-            'mask_color', 'mask_alpha', 'mask_visible', 'render_options', 'reacquire_seconds'}
+            'mask_color', 'mask_alpha', 'mask_visible', 'render_options', 'reacquire_seconds', 'video_selection',
+            'category_tracking'}
     if set(value)-keys:
         raise ValueError(f'Unknown session setting: {", ".join(sorted(set(value)-keys))}')
     if value.get('kind') != 'rgb_point_tracking_session' or value.get('schema_version') != 1:
         raise ValueError('Expected an exported point session config (schema 1); use --tracker-options for a plain KLT options JSON')
     frame, recursive, width, fps = (value.get('frame', 0), value.get('recursive', True),
-                                    value.get('max_width', 1280), value.get('overlay_fps'))
+                                    value.get('max_width', 1280), value.get('overlay_fps', 120))
     if isinstance(frame, bool) or not isinstance(frame, int) or frame < 0:
         raise ValueError('Session frame must be a nonnegative integer')
     if not isinstance(recursive, bool) or isinstance(width, bool) or not isinstance(width, int) or width < 1:
@@ -166,20 +173,40 @@ def _normalize(value):
     return settings_snapshot(candidate, source_dir=source, recursive=recursive,
                              frame=frame, overlay_fps=fps, max_width=width,
                              mask_color=color, mask_alpha=alpha, mask_visible=visible,
-                             render_options=value.get('render_options'))
+                             render_options=value.get('render_options'),
+                             video_selection=value.get('video_selection'), category_tracking=value.get('category_tracking'))
 
 
-def settings_snapshot(processor, *, overlay_fps=None, max_width=1280,
+def settings_snapshot(processor, *, overlay_fps=120, max_width=1280,
                       source_dir=None, recursive=True, frame=0,
                       mask_color='#45b8e8', mask_alpha=.3, mask_visible=True,
-                      render_options=None):
+                      render_options=None, video_selection=None, category_tracking=None):
     from .render_options import normalize_render_options
     options = dict(processor.backend_options)
-    if processor.backend != 'tapnextpp':
+    if processor.backend in ('klt', 'klt-affine', 'klt-template'):
         from .klt import available_options
         options = {k: v for k, v in options.items() if k in available_options(processor.backend)}
     tap = {key: _portable(value) if key in ('repo', 'checkpoint') and value else value
            for key, value in processor.options.items()}
+    selection = None
+    if video_selection is not None:
+        from .video_browser import VideoSelection
+        if not isinstance(video_selection, dict) or set(video_selection)-{'queued', 'scope', 'selected'}:
+            raise ValueError('Invalid saved video selection')
+        queued = video_selection.get('queued', [])
+        selected = video_selection.get('selected')
+        if not isinstance(queued, list) or any(not isinstance(item, str) for item in queued):
+            raise ValueError('Saved queue must be a list of video paths')
+        if selected is not None and not isinstance(selected, str):
+            raise ValueError('Saved selected video must be a path or null')
+        paths = [contained_path(ROOT/Path(item).expanduser(), 'data') for item in queued]
+        target = contained_path(ROOT/Path(selected).expanduser(), 'data') if selected is not None else None
+        candidate = VideoSelection([*paths, *([target] if target is not None else [])])
+        candidate.restore(dict(queued=[str(item) for item in paths], selected=str(target) if target else None,
+                               scope=video_selection.get('scope', 'all')))
+        selection = dict(queued=[_portable(item) for item in candidate.queued], scope=candidate.scope,
+                         selected=_portable(target) if target else None)
+    from .category_tracking import normalize_options
     return {'kind': 'rgb_point_tracking_session', 'schema_version': 1,
             'source_dir': _portable(ROOT/Path(source_dir)) if source_dir is not None else None,
             'recursive': recursive, 'frame': frame, 'tracker': processor.backend,
@@ -188,7 +215,8 @@ def settings_snapshot(processor, *, overlay_fps=None, max_width=1280,
             'reacquire_seconds': getattr(processor, 'reacquire_seconds', .5),
             'overlay_fps': overlay_fps, 'max_width': max_width,
             'mask_color': mask_color, 'mask_alpha': mask_alpha, 'mask_visible': mask_visible,
-            'render_options': normalize_render_options(render_options)}
+            'render_options': normalize_render_options(render_options), 'video_selection': selection,
+            'category_tracking': normalize_options(category_tracking)}
 
 
 def save_settings(path, value):

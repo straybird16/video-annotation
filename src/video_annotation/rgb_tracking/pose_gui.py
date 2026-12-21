@@ -219,7 +219,7 @@ class PoseRefinementTab(ttk.Frame if ttk is not None else object):
         inputs = ttk.LabelFrame(self, text='Input and method', padding=10)
         inputs.pack(fill='x', pady=6)
         source = ttk.Frame(inputs); source.pack(fill='x', pady=4)
-        ttk.Label(source, text='Point CSV:').pack(side='left')
+        ttk.Label(source, text='Tracks (JSON / CSV):').pack(side='left')
         entry = ttk.Entry(source, textvariable=self.tracks_var)
         entry.pack(side='left', fill='x', expand=True, padx=6); self.controls.append(entry)
         self.button(source, 'Use current tracks', self.use_current_tracks)
@@ -305,6 +305,8 @@ class PoseRefinementTab(ttk.Frame if ttk is not None else object):
         actions = ttk.Frame(self); actions.pack(fill='x', pady=7)
         self.button(actions, 'Run refinement', self.run, row=0, column=0)
         self.button(actions, 'Render existing pose (no fitting)', self.render_existing, row=0, column=1)
+        self.button(actions, 'Refine batch scope', self.run_batch, row=2, column=0)
+        self.button(actions, 'Render batch scope', lambda: self.run_batch(render_only=True), row=2, column=1)
         self.cancel_button = ttk.Button(actions, text='Cancel', command=self.cancel_processing, state='disabled')
         self.cancel_button.grid(row=0, column=2, padx=4, pady=3, sticky='w')
         self.button(actions, 'Open refined-track folder', lambda: self.open_folder('tracks'), row=1, column=0)
@@ -378,7 +380,8 @@ class PoseRefinementTab(ttk.Frame if ttk is not None else object):
         if chosen is None:
             if self.owner.processor is None:
                 raise ValueError('Select a point tracker first, or browse saved tracks')
-            base = self.owner.processor.paths_for(video)['tracks']
+            processor = self.owner.tracking_processor() if hasattr(self.owner, 'tracking_processor') else self.owner.processor
+            base = processor.paths_for(video)['tracks']
             variable = getattr(review, 'track_name', None)
             name = variable.get().strip() if variable is not None else 'corrected/points.csv'
             chosen = preferred_tracks(base, name=name or 'corrected/points.csv')
@@ -389,10 +392,20 @@ class PoseRefinementTab(ttk.Frame if ttk is not None else object):
         self.status.set(f'Selected saved tracks: {chosen}')
         return chosen
 
+    def video_selected(self, video):
+        self.tracks_var.set('')
+        self.last_result = None
+        self._last_result_input = None
+        self.timings.set('')
+        try:
+            self.use_current_tracks()
+        except ValueError:
+            self.status.set('No saved point tracks for this selection; track it first or browse a CSV.')
+
     def browse(self):
         self.require_idle()
         path = filedialog.askopenfilename(parent=self, title='Choose saved point tracks',
-            initialdir=ROOT/'data/pseudo-ground-truths/point_tracks', filetypes=[('Point tracks', '*.csv')])
+            initialdir=ROOT/'data/pseudo-ground-truths/point_tracks', filetypes=[('Tracks', '*.json *.csv')])
         if path:
             self.tracks_var.set(path)
 
@@ -466,6 +479,11 @@ class PoseRefinementTab(ttk.Frame if ttk is not None else object):
             saved = contained_path(previous['tracks'], 'data')
             if saved.is_file():
                 tracks = saved
+        options = self.render_request()
+        self.launch_pose_job(tracks, options, render_only=True, selected_input=selected_input)
+
+    def render_request(self):
+        """Render-only settings never parse or instantiate a pose fitter."""
         interpolate = self.variables['interpolate_existing'].get()
         gap_seconds = float(self.variables['gap_seconds'].get()) if interpolate else 0.
         gap_neighbors = int(self.variables['gap_neighbors'].get()) if interpolate else 0
@@ -477,16 +495,46 @@ class PoseRefinementTab(ttk.Frame if ttk is not None else object):
         max_frames = int(text) if text else None
         if (point_ids is not None and any(value < 0 for value in point_ids)) or (max_frames is not None and max_frames < 1):
             raise ValueError('Point IDs must be nonnegative and maximum frames positive or blank')
-        options = dict(fps=getattr(self.owner, 'overlay_fps', None),
+        return dict(fps=getattr(self.owner, 'overlay_fps', None),
                        max_width=getattr(self.owner, 'max_width', 1280),
                        render_options=deepcopy(getattr(self.owner, 'render_options', None)),
                        gap_seconds=gap_seconds, gap_neighbors=gap_neighbors,
                        force=self.variables['force'].get(), point_ids=point_ids, max_frames=max_frames)
-        self.launch_pose_job(tracks, options, render_only=True, selected_input=selected_input)
 
-    def launch_pose_job(self, tracks, options, *, render_only=False, selected_input=None):
+    def run_batch(self, *, render_only=False, overlay=None):
+        """Use the same library/explicit queue as all other annotation tabs."""
+        self.require_idle()
+        if self.owner.processor is None:
+            raise ValueError('Select a point tracker before choosing batch inputs')
+        from .publication import preferred_tracks
+        videos = self.owner.processing_videos()
+        review = getattr(self.owner, 'review', None)
+        name = review.track_name.get().strip() if review is not None else 'corrected/points.csv'
+        inputs = []
+        for video in videos:
+            processor = self.owner.tracking_processor() if hasattr(self.owner, 'tracking_processor') else self.owner.processor
+            path = preferred_tracks(processor.paths_for(video)['tracks'], name=name or 'corrected/points.csv')
+            if render_only:
+                refined = path.parent/('refined-'+self.variables['method'].get())/('tracks.json' if path.suffix.lower() == '.json' else 'points.csv')
+                if refined.is_file():
+                    path = refined
+            if path.is_file():
+                inputs.append(path)
+        if not inputs:
+            raise ValueError('No saved point tracks in the chosen batch scope')
+        values = {name: variable.get() for name, variable in self.variables.items()}
+        if render_only:
+            options = self.render_request()
+        else:
+            options = parse_options(values)
+            options.update(overlay=values['overlay'] if overlay is None else overlay,force=values['force'],
+                overlay_fps=self.owner.overlay_fps,max_width=self.owner.max_width,
+                render_options=deepcopy(self.owner.render_options))
+        self.launch_pose_job(inputs[0], options, render_only=render_only, batch=inputs)
+
+    def launch_pose_job(self, tracks, options, *, render_only=False, selected_input=None, batch=None):
         """Share cancellation and Tk busy-state handling for fit and render jobs."""
-        self._job_input = str(Path(selected_input or tracks).resolve())
+        self._job_input = None if batch else str(Path(selected_input or tracks).resolve())
         self.busy = self._owns_controller_busy = self.owner.controller.busy = True
         self.cancel.clear()
         for widget in self.controls:
@@ -501,8 +549,22 @@ class PoseRefinementTab(ttk.Frame if ttk is not None else object):
                     from video_annotation.pose.workflow import render_existing_point_poses as function
                 else:
                     from video_annotation.pose.workflow import refine_point_tracks as function
-                result = function(tracks, **options, cancel=self.cancel.is_set,
-                    progress=lambda message: self.events.put(('progress', message)))
+                completed = []
+                for index, path in enumerate(batch or [tracks], 1):
+                    if self.cancel.is_set():
+                        raise RuntimeError('Batch cancelled; completed outputs are preserved')
+                    self.events.put(('progress', f'{index}/{len(batch or [tracks])}: {path}'))
+                    completed.append(function(path, **options, cancel=self.cancel.is_set,
+                        progress=lambda message: self.events.put(('progress', message))))
+                result = dict(completed[-1]) if batch else completed[-1]
+                if batch:
+                    result['batch_completed'] = len(completed)
+                    result['batch_results'] = completed
+                    # Mean per-frame latency cannot be averaged without equal
+                    # work. Sum measured durations and leave that mean blank.
+                    timings = [entry.get('timing', {}) for entry in completed]
+                    result['timing'] = {key:sum(entry.get(key,0.) or 0. for entry in timings)
+                        for key in set().union(*(entry.keys() for entry in timings)) if key.endswith('_seconds')}
                 self.events.put(('done', result))
             except BaseException as error:
                 self.events.put(('error', f'{type(error).__name__}: {error}'))
@@ -537,7 +599,8 @@ class PoseRefinementTab(ttk.Frame if ttk is not None else object):
                     self.last_result = value
                     self._last_result_input = self._job_input
                     self.timings.set(timing_text(value))
-                    self.status.set(f'Completed: {value.get("output_dir", value.get("output", ""))}')
+                    self.status.set(f'Completed {value["batch_completed"]} videos in batch scope.' if value.get('batch_completed')
+                        else f'Completed: {value.get("output_dir", value.get("output", ""))}')
                 else:
                     self.status.set(f'Pose task stopped: {value}')
         except queue.Empty:

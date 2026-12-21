@@ -32,11 +32,30 @@ def nonnegative(value):
     return result
 
 
+def viewing_fps(value):
+    """An explicit source/none/blank keeps the source metadata rate."""
+    return None if str(value).strip().lower() in ('', 'source', 'none') else float(value)
+
+
 def parser():
-    p = argparse.ArgumentParser(description=__doc__, epilog="Locations: --workspace DIR (default: current directory); --models-root DIR (optional model checkouts/weights). Relative file arguments use the current directory.")
+    p = argparse.ArgumentParser(description=__doc__, epilog="Locations: --choose-workspace (folder picker), --workspace DIR (default: current directory); --models-root DIR (optional model checkouts/weights). Relative file arguments use the current directory.")
     sub = p.add_subparsers(dest="command", required=True)
     from .comparison_render import add_arguments
     add_arguments(sub.add_parser('compare', help='compare saved original and corrected overlays across videos'))
+    boxes = sub.add_parser('fit-boxes', help='add tight boxes to saved reference mask rows; no inference')
+    boxes.add_argument('--reference-root', type=Path, help='default: workspace data/reference/rgb')
+    boxes.add_argument('--report', type=Path, help='report/backups directory under outputs')
+    boxes.add_argument('--dry-run', action='store_true')
+    merge_boxes = sub.add_parser('merge-boxes', help='merge OSTrack parts into one verified JSON and remove merged parts')
+    merge_boxes.add_argument('--force', action='store_true', help='allow replacement of an existing destination')
+    merge_boxes.add_argument('--manifest', type=Path, required=True)
+    merge_boxes.add_argument('--output', type=Path)
+    merge_boxes.add_argument('--keep-parts', action='store_true')
+    guard = sub.add_parser('jump-guard', help='save a separate point/object acceleration-cutoff proposal; preserve input')
+    guard.add_argument('--tracks', type=Path, required=True)
+    guard.add_argument('--output', type=Path, help='new JSON under data; default corrected-jump/tracks.json')
+    guard.add_argument('--max-acceleration', type=float, required=True, help='positive source pixels/frame²')
+    guard.add_argument('--point-ids', type=int, nargs='+', help='only these IDs; default all')
     descriptions = {
         "check": "check the TAPNext++ model and runtime",
         "track": "track explicit points in one video",
@@ -49,6 +68,7 @@ def parser():
         s = sub.add_parser(name, help=description, description=description)
         tap_only = name in ("check", "benchmark")
         if not tap_only:
+            s.add_argument('--max-acceleration', type=float, help='OSTrack inference center guard, pixels/frame²; 0 disables; saves separate guarded variant')
             s.add_argument("--reacquire-seconds", type=float,
                            help="allow tracker recovery within this many source-video seconds (default 0.5; 0 ends immediately)")
             s.add_argument("--tracker", choices=BACKENDS, default=DEFAULT_BACKEND,
@@ -94,6 +114,9 @@ def parser():
                        help="experimental TAPNext++ compilation; included in timings")
         s.add_argument("--threads", type=positive, default=8 if tap_only else None,
                        help="CPU worker threads (KLT default: 1; TAPNext++ default: 8)")
+        s.add_argument("--tap-smoothing-seconds", dest="smoothing_seconds", type=float,
+                       default=.1 if tap_only else None,
+                       help="TAPNext++ post-track degree-2 SG window in source seconds (default 0.1; 0 disables)")
     track = sub.choices["track"]
     track.add_argument("--video", type=Path, required=True)
     queries = track.add_mutually_exclusive_group(required=True)
@@ -103,7 +126,8 @@ def parser():
     track.add_argument("--batch-size", type=positive,
                        help="consecutive frames per call; KLT default 1, TAP default 1 at 512 / 32 at 256")
     track.add_argument("--max-frames", type=positive)
-    track.add_argument("--output", type=Path, required=True, help="point CSV, under data/")
+    track.add_argument("--force", action="store_true", help="allow replacing an existing prediction")
+    track.add_argument("--output", type=Path, required=True, help="point CSV, or OSTrack tracks.json, under data/")
     track.add_argument("--profile", type=Path, help="optional timing JSON, under outputs/")
     bench = sub.choices["benchmark"]
     bench.add_argument("--video", type=Path, help="otherwise use a reproducible moving synthetic texture")
@@ -113,14 +137,21 @@ def parser():
     bench.add_argument("--output", type=Path, required=True, help="timing/correctness JSON, under outputs/")
     for name in ("annotate", "process"):
         command = sub.choices[name]
-        command.add_argument("--source-dir", type=Path, help="RGB folder; may be supplied by --config")
+        command.add_argument("--source-dir", type=Path, help="video folder (default WORKSPACE/data/videos or saved config)")
         command.add_argument("--config", type=Path, help="saved GUI session settings; explicit flags override them")
         command.add_argument("--no-recursive", action="store_true")
         command.add_argument("--batch-size", type=positive)
         command.add_argument("--max-frames", type=positive)
         command.add_argument("--overlay", action="store_true", help="save a portable MP4 sanity preview; enables tracking in annotate")
-        command.add_argument("--overlay-fps", type=float, help="preview FPS only; defaults to source metadata")
+        command.add_argument("--overlay-fps", type=viewing_fps, default=120,
+                             help="preview FPS only (default 120); source uses source metadata")
         command.add_argument("--max-width", type=positive, default=1280, help="maximum overlay width")
+        command.add_argument('--by-category', action=argparse.BooleanOptionalAction, default=None,
+                             help='route saved labels sequentially: planar KLT, physical TAPNext++, object_center SAM')
+        command.add_argument('--categories', nargs='+', choices=('planar', 'physical', 'object_center'),
+                             help='categories to process; unassigned points are skipped')
+        command.add_argument('--sam-model', choices=('sam21', 'sam31'), help='object-center SAM model (default sam31)')
+        command.add_argument('--sam-min-score', type=float, help='minimum new SAM mask confidence (default .85)')
     sub.choices["annotate"].add_argument("--frame", type=int, default=0, help="default query frame for unlabeled videos")
     sub.choices["annotate"].add_argument("--track", action="store_true", help="track after saving each video's points")
     sub.choices["process"].add_argument("--force", action="store_true", help="recompute matching tracks; prior results preserved")
@@ -129,19 +160,24 @@ def parser():
                                         help="with --render-only, first clean original and corrected CSVs in place; keep backups")
     sub.choices["process"].add_argument("--corrected-name", default="corrected/points.csv",
                                         help="prefer these saved corrections relative to each prediction folder when rendering")
-    render = sub.add_parser("render", help="render an existing point CSV without loading the model")
+    render = sub.add_parser("render", help="render existing JSON/CSV tracks without loading the model")
     render.add_argument("--tracks", type=Path, required=True)
     render.add_argument("--output", type=Path, required=True)
-    render.add_argument("--fps", type=float, help="preview FPS, not physical playback/label timing")
+    render.add_argument("--fps", type=viewing_fps, default=120,
+                        help="preview FPS (default 120); source uses source metadata")
     render.add_argument("--max-width", type=positive, default=1280)
     render.add_argument("--force", action="store_true")
     render.add_argument("--reacquire-seconds", type=float, help="override stored recovery window in source-video seconds")
+    export_json = sub.add_parser('export-json', help='export existing tracks as one timestamped JSON collection; run no tracker')
+    export_json.add_argument('--force', action='store_true', help='allow replacement of an existing destination')
+    export_json.add_argument('--tracks', type=Path, required=True, help='existing CSV with metadata or track collection JSON')
+    export_json.add_argument('--output', type=Path, required=True, help='new JSON collection under data/')
     for name in ('render-named', 'export-ready'):
         command = sub.add_parser(name, help='render or export uniformly named corrected tracks across a master folder')
         command.add_argument('--master', type=Path, default=Path('data/pseudo-ground-truths/point_tracks'))
         command.add_argument('--name', default='corrected/points.csv', help='CSV path relative to each prediction folder')
         command.add_argument('--output-dir', type=Path, required=name == 'export-ready')
-    sub.choices['render-named'].add_argument('--fps', type=float)
+    sub.choices['render-named'].add_argument('--fps', type=viewing_fps, default=120)
     sub.choices['render-named'].add_argument('--max-width', type=positive, default=1280)
     sub.choices['render-named'].add_argument('--reacquire-seconds', type=float)
     clean = sub.add_parser("clean", help="clean existing original/corrected point CSVs in place, without tracking or rendering")
@@ -155,14 +191,14 @@ def parser():
     smooth.add_argument("--output", type=Path, help="new CSV; default smoothed/points.csv beside input")
     smooth.add_argument("--window-seconds", type=float, default=.1)
     smooth.add_argument("--overlay", action="store_true")
-    smooth.add_argument("--overlay-fps", type=float)
+    smooth.add_argument("--overlay-fps", type=viewing_fps, default=120)
     smooth.add_argument("--max-width", type=positive, default=1280)
     reindex = sub.add_parser('reindex',help='compact saved point IDs, including linked corrections/poses, with backups')
     reindex.add_argument('--data-dir',type=Path,help='workspace data directory; default data/')
     reindex.add_argument('--dry-run',action='store_true')
     from ..pose.methods import METHODS, DEFAULT_METHOD
     refine = sub.add_parser("refine", help="refine saved point patches with selectable correlation/geometric methods")
-    refine.add_argument("--tracks", type=Path, required=True, help="original or corrected point CSV")
+    refine.add_argument("--tracks", type=Path, required=True, help="original or corrected JSON/CSV tracks")
     refine.add_argument('--render-only', action='store_true',
                         help='render poses already stored in the unified CSV; run no fitting')
     refine.add_argument('--interpolate-existing', action='store_true',
@@ -248,7 +284,8 @@ def parser():
                         help="raw accepted samples per side of a filled gap, at least 1; 0 disables")
     refine.add_argument("--opencv-threads", type=positive, default=1)
     refine.add_argument("--overlay", action="store_true", help="render a combined bounding-circle/rotation MP4")
-    refine.add_argument("--overlay-fps", type=float, help="preview speed only; source frame IDs/timestamps are preserved")
+    refine.add_argument("--overlay-fps", type=viewing_fps, default=120,
+                        help="preview FPS only (default 120); source uses source metadata")
     refine.add_argument("--max-width", type=positive, default=1280)
     refine.add_argument("--force", action="store_true", help="recompute matching results")
     from .render_options import RENDER_PRESETS
@@ -257,6 +294,16 @@ def parser():
         command.add_argument('--render-max-frames', type=positive, help='preview limit only; does not shorten tracks')
         command.add_argument('--crf', type=int, help='H.264 quality 0–51; lower is higher quality (default 18)')
         command.add_argument('--preset', choices=RENDER_PRESETS)
+        command.add_argument('--category-videos', action=argparse.BooleanOptionalAction, default=None,
+                             help='save planar, physical and objects MP4s alongside the combined video (default enabled)')
+        command.add_argument('--source-resolution', action=argparse.BooleanOptionalAction, default=None,
+                             help='keep source size and ignore --max-width (default enabled)')
+        command.add_argument('--fast-decode', action=argparse.BooleanOptionalAction, default=None,
+                             help='tune H.264 for fast decoding (default enabled)')
+        command.add_argument('--physical-point-radius', type=positive, help='physical point radius in pixels (default 2)')
+        command.add_argument('--physical-point-alpha', type=float, help='physical point opacity (default .65)')
+        command.add_argument('--object-line-width', type=positive, help='object box line width in pixels (default 1)')
+        command.add_argument('--object-alpha', type=float, help='object box opacity (default .85)')
         if name != 'refine':
             command.add_argument('--trails', action=argparse.BooleanOptionalAction, default=None)
             command.add_argument('--trail-length', type=positive)
@@ -282,14 +329,24 @@ def tracking_configuration(args):
                       'center_smoothing','center_smoothing_px','tracking_policy','combined_motion_weight',
                       'template_stable_frames','output_smoothing_seconds')})
     options.update({key: value for key, value in overrides.items() if value is not None})
+    if getattr(args,'max_acceleration',None) is not None:
+        if args.tracker != 'ostrack':raise ValueError('--max-acceleration during tracking requires OSTrack; use jump-guard for saved point tracks')
+        options['center_acceleration_limit']=args.max_acceleration
     tap_flags = ("repo", "checkpoint", "resolution", "device", "precision", "compile")
     explicit = ["--" + key.replace("_", "-") for key in tap_flags if getattr(args, key) is not None]
-    if args.tracker != "tapnextpp" and explicit:
+    if args.tracker != "tapnextpp" and explicit and not category_configuration(args)['enabled']:
         raise ValueError(f"{' '.join(explicit)} only apply to --tracker tapnextpp")
     tap = dict(repo=args.repo or DEFAULT_REPO, checkpoint=args.checkpoint,
                resolution=args.resolution or 512, device=args.device or "cuda",
-               precision=args.precision or "auto", compile_model=bool(args.compile), threads=args.threads or 8)
-    if args.tracker == "tapnextpp":
+               precision=args.precision or "auto", compile_model=bool(args.compile), threads=args.threads or 8,
+               smoothing_seconds=.1 if args.smoothing_seconds is None else args.smoothing_seconds)
+    if category_configuration(args)['enabled']:
+        from .tapnextpp import ROOT
+        for key, setting in getattr(args, '_session_tap_options', {}).items():
+            field = 'compile' if key == 'compile_model' else key
+            if getattr(args, field, None) is None:
+                tap[key] = ROOT/Path(setting) if key in ('repo', 'checkpoint') and setting else setting
+    if args.tracker in ("tapnextpp", "ostrack"):
         canonical = validate_backend_options(args.tracker, options)
     else:
         from .klt import available_options
@@ -323,24 +380,45 @@ def resolve_session_args(args, argv):
         for key in ('mask_color', 'mask_alpha', 'mask_visible'):
             setattr(args, key, value[key])
         args._render_options = value['render_options']
+        args._category_tracking = value.get('category_tracking')
+        args._session_tap_options = value['tap_options']
         if args.tracker == 'tapnextpp':
             for key, setting in value['tap_options'].items():
-                flag = '--compile' if key == 'compile_model' else '--'+key.replace('_', '-')
+                flag = ('--compile' if key == 'compile_model' else
+                        '--tap-smoothing-seconds' if key == 'smoothing_seconds' else '--'+key.replace('_', '-'))
                 if flag not in explicit:
                     setattr(args, 'compile' if key == 'compile_model' else key, setting)
+    from .tapnextpp import ROOT
     if not args.source_dir:
-        raise ValueError('Provide --source-dir or load a --config containing source_dir')
+        args.source_dir = ROOT / "data/videos"
+    elif args.config and not any(arg.split("=", 1)[0] == "--source-dir" for arg in argv):
+        args._workspace_relative_source = True
+    if args.command == 'annotate' and not args.config and args.by_category is None:
+        args.by_category = not any(arg.split("=", 1)[0] == "--tracker" for arg in argv)
 
 
 def rendering_configuration(args):
     from .render_options import normalize_render_options
     value = dict(getattr(args, '_render_options', {}))
-    for key in ('crf', 'preset', 'trails', 'trail_length', 'max_frames'):
+    for key in ('crf', 'preset', 'trails', 'trail_length', 'max_frames', 'category_videos',
+                'source_resolution', 'fast_decode', 'physical_point_radius', 'physical_point_alpha',
+                'object_line_width', 'object_alpha'):
         field = 'render_max_frames' if key == 'max_frames' else key
         setting = getattr(args, field, None)
         if setting is not None:
             value[key] = setting
     return normalize_render_options(value)
+
+
+def category_configuration(args):
+    from .category_tracking import normalize_options
+    value = dict(getattr(args, '_category_tracking', None) or {})
+    for field, key in (('by_category', 'enabled'), ('categories', 'categories'),
+                       ('sam_model', 'sam_backend'), ('sam_min_score', 'min_sam_score')):
+        setting = getattr(args, field, None)
+        if setting is not None:
+            value[key] = setting
+    return normalize_options(value)
 
 
 def load_tracker(args):
@@ -352,12 +430,27 @@ def load_tracker(args):
     else:
         tracker = Tracker(repo=args.repo, checkpoint=args.checkpoint, resolution=args.resolution,
                           device=args.device, precision=args.precision, compile_model=args.compile,
-                          threads=args.threads)
+                          threads=args.threads, smoothing_seconds=args.smoothing_seconds)
     tracker.synchronize()
     return tracker, time.perf_counter() - begin
 
 
 def track(args):
+    from .overwrite import require_permission
+    require_permission([args.output], args.force)
+    if args.tracker == 'ostrack':
+        if args.queries is None:
+            raise ValueError('OSTrack needs --queries with saved box/mask references, not a bare --query point')
+        queries = args.queries.resolve()
+        if args.output.resolve() in {queries, queries.with_suffix('.json'), args.video.resolve()}:
+            raise ValueError('Choose a box output separate from the video and reference files')
+        from .annotations import read_reference_file
+        from .ostrack import Processor as BoxProcessor
+        options,_=tracking_configuration(args)
+        result=BoxProcessor(options,max_frames=args.max_frames).process(args.video,
+            read_reference_file(args.queries),output=args.output,force=args.force,progress=lambda m:print(m,flush=True))
+        print(json.dumps(result,indent=2))
+        return
     from .workflow import export_tracks
     from video_annotation.common.video import probe_video
     from .annotations import validate_reference
@@ -394,7 +487,7 @@ def track(args):
     patch_regions = load_patch_regions(reference, video, tracker.config.patch_radius) if args.tracker != "tapnextpp" and "patches" in reference else None
     result = export_tracks(video, points, frame, output, tracker, batch_size=batch_size,
                            max_frames=args.max_frames, provenance=provenance, source=source, patch_regions=patch_regions,
-                           point_ids=reference.get("point_ids"),
+                           point_ids=reference.get("point_ids"), point_frames=reference.get("point_frames"),
                            reacquire_seconds=.5 if args.reacquire_seconds is None else args.reacquire_seconds)
     result.update(load_seconds=load_seconds, provenance_seconds=provenance_seconds,
                   setup_seconds=setup_seconds)
@@ -407,12 +500,16 @@ def folder_command(args):
     from .annotations import PointController, discover_videos, reference_path
     from .workflow import Processor
     options, tap = tracking_configuration(args)
+    if getattr(args, "_workspace_relative_source", False):
+        from .tapnextpp import ROOT
+        args.source_dir = ROOT / args.source_dir
     skipped = []
     videos = discover_videos(args.source_dir, not args.no_recursive, skipped)
     for video, reason in skipped:
         print(f"Skipped {video}: {reason}", flush=True)
     if not videos:
-        raise ValueError("no valid source videos found")
+        raise ValueError(f"No playable videos found in {args.source_dir}. Put a video under data/videos "
+                         "or run video-annotate --choose-workspace.")
     print(f"Found {len(videos)} source videos. Saved point references are reloaded automatically.", flush=True)
     processor = Processor(backend=args.tracker, backend_options=options, **tap,
                           batch_size=args.batch_size, max_frames=args.max_frames, source_root=args.source_dir,
@@ -426,8 +523,25 @@ def folder_command(args):
                      mask_color=getattr(args, 'mask_color', '#45b8e8'),
                      mask_alpha=getattr(args, 'mask_alpha', .3),
                      mask_visible=getattr(args, 'mask_visible', True),
-                     render_options=rendering_configuration(args)).run()
+                     render_options=rendering_configuration(args),
+                     category_tracking=category_configuration(args)).run()
     else:
+        routing = category_configuration(args)
+        if routing.pop('enabled') and processor.backend != 'ostrack':
+            from .category_tracking import CategoryProcessor
+            if processor.backend == 'klt-template':
+                # Explicit KLT CLI overrides take precedence over a cached route snapshot.
+                routing['klt_options'] = dict(processor.backend_options)
+            processor = CategoryProcessor(processor, **routing)
+        if not args.render_only and not args.force:
+            from .overwrite import require_permission
+            from .model_jobs import CategoryProcessor, existing_category_tracks
+            if isinstance(processor, CategoryProcessor):
+                paths = existing_category_tracks(processor, videos)
+            else:
+                paths = [processor.paths_for(video)["tracks"] for video in videos
+                         if processor.backend == "ostrack" or reference_path(video, args.source_dir).is_file()]
+            require_permission(paths, args.force)
         if args.clean_existing:
             if not args.render_only:
                 raise ValueError("--clean-existing requires --render-only; use clean --master DIR for data-only cleanup")
@@ -457,6 +571,8 @@ def saved_track_files(master):
         raise ValueError(f"Prediction folder does not exist: {master}")
     paths = []
     for path in sorted(master.rglob("*.csv")):
+        if any(part.startswith('.') for part in path.relative_to(master).parts):
+            continue  # Disposable JSON compatibility views are not source predictions.
         metadata = path.with_suffix(".json")
         if metadata.is_file() and json.loads(metadata.read_text()).get("kind") == "rgb_point_tracks":
             paths.append(path)
@@ -580,9 +696,24 @@ def main(argv=None):
     args = p.parse_args(argv)
     try:
         resolve_session_args(args, argv)
-        if args.command == "compare":
+        if args.command == 'compare':
             from .comparison_render import command
             command(args)
+        elif args.command == 'jump-guard':
+            from .jump_guard import propose_jump_guard
+            print(json.dumps(propose_jump_guard(args.tracks,args.output,max_acceleration=args.max_acceleration,point_ids=args.point_ids),indent=2))
+        elif args.command == 'merge-boxes':
+            from .ostrack import merge_box_tracks
+            from .overwrite import require_permission
+            destination = args.output or Path(json.loads(args.manifest.read_text())['output'])
+            if destination.resolve() == args.manifest.resolve():
+                raise ValueError('Choose a box output separate from the manifest')
+            require_permission([destination], args.force)
+            print(json.dumps(merge_box_tracks(args.manifest, destination, delete_parts=not args.keep_parts), indent=2))
+        elif args.command == 'fit-boxes':
+            from .reference_boxes import fit_reference_boxes
+            print(json.dumps(fit_reference_boxes(args.reference_root, report=args.report,
+                                                dry_run=args.dry_run), indent=2))
         elif args.command == "track":
             track(args)
         elif args.command in ("annotate", "process"):
@@ -593,6 +724,14 @@ def main(argv=None):
                                            max_width=args.max_width, force=args.force,
                                            render_options=rendering_configuration(args),
                                            reacquire_seconds=args.reacquire_seconds), indent=2))
+        elif args.command == 'export-json':
+            from .track_json import materialize_tracks, export_tracks_json
+            from .overwrite import require_permission
+            if args.output.resolve() == args.tracks.resolve():
+                raise ValueError('Choose a destination separate from the input tracks')
+            require_permission([args.output], args.force)
+            output = export_tracks_json(materialize_tracks(args.tracks), args.output)
+            print(json.dumps({'output': str(output)}))
         elif args.command == 'reindex':
             from .reindex import reindex_saved_points
             print(json.dumps(reindex_saved_points(args.data_dir,dry_run=args.dry_run),indent=2))

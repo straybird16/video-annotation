@@ -1,11 +1,13 @@
 """Focused model-free checks for review loss display and source-time policy."""
 from types import SimpleNamespace
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock,patch,PropertyMock
 
 import numpy as np
 
-from video_annotation.rgb_tracking.review_gui import TrackReview
+from video_annotation.rgb_tracking.review_gui import TrackReview, review_sources
 
 
 class Value:
@@ -15,8 +17,83 @@ class Value:
 
 
 class PointReviewLossTests(unittest.TestCase):
+    def test_review_lists_models_separately_from_saved_edits(self):
+        with TemporaryDirectory() as temp:
+            folder = Path(temp)
+            paths = [folder/name for name in (
+                "klt-template/adaptive/points.csv", "klt-template/adaptive/physical/points.csv",
+                "tapnextpp/points.csv", "categorized/tracks.json", "ostrack/tracks.json",
+                "ostrack/guarded-accel40/tracks.json", "categorized/sam31/tracks.json",
+                "klt-template/adaptive/corrected/points.csv")]
+            for path in paths:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.touch()
+            self.assertCountEqual(review_sources(folder).values(), paths[:4])
+            self.assertCountEqual(review_sources(folder, boxes=True).values(), paths[4:7])
+
+    def test_filter_and_single_track_preserve_other_ids_and_seek_later_starts(self):
+        review = TrackReview.__new__(TrackReview)
+        review.model = SimpleNamespace(point_ids=[8, 2, 17], query_frames=[0, 5, 0],
+                                       frames=np.arange(10), deleted_ids=set())
+        review.require_model = lambda: review.model
+        review.points, review.feature_picker, review.canvas, review.seek = Mock(), Mock(), Mock(), Mock()
+        review.point_var, review.feature_var = Value("8"), Value("Planar patch")
+        review.feature_ids = {"Planar patch": [8, 17], "3D point": [2]}
+        review.frame_index, review.only_selected = 0, Value(False)
+        review.sync_tracks()
+        self.assertEqual(review.visible_columns(), [0, 2])
+        review.only_selected.set(True)
+        self.assertEqual(review.visible_columns(), [0])
+        review.feature_var.set("3D point")
+        review.select_type()
+        review.seek.assert_called_once_with(5)
+        self.assertEqual(review.visible_columns(), [1])
+        self.assertEqual(review.model.point_ids, [8, 2, 17])
+
+    def test_points_and_boxes_advance_only_after_single_track_corrections(self):
+        from video_annotation.mask_tracking.object_review import BoxTrackReview
+        for cls in (TrackReview, BoxTrackReview):
+            review = cls.__new__(cls)
+            review.model = SimpleNamespace(point_ids=[7], frames=np.arange(12), status="",
+                                           set_anchor=Mock(), set_box_anchor=Mock())
+            review.require_model = lambda: review.model
+            review.sync_anchors, review.refresh_preview = Mock(), Mock()
+            review.point_var, review.status, review.frame_index = Value("7"), Value(""), 2
+            review.only_selected, review.visible_var = Value(False), Value(True)
+            review.auto_advance, review.advance_var = Value(True), Value("4")
+            commit = (lambda: review.set_anchor([1, 2])) if cls is TrackReview else (
+                lambda: review.commit_box([1, 2, 3, 4]))
+            commit()
+            review.refresh_preview.assert_called_once_with(frame=None)
+            review.only_selected.set(True)
+            commit()
+            review.refresh_preview.assert_called_with(frame=6)
+            review.advance_var.set("0")
+            with self.assertRaisesRegex(ValueError, "positive"):
+                commit()
+            self.assertEqual(review.refresh_preview.call_count, 2)
+
+    def test_delete_track_refreshes_selection_and_is_undoable(self):
+        review = TrackReview.__new__(TrackReview)
+        deleted = set()
+        review.model = SimpleNamespace(delete_track=lambda identity: deleted.add(identity))
+        review.require_model = lambda: review.model
+        review.selected_point = lambda: (7, 0)
+        review.refresh_preview, review.status = Mock(), Value('')
+        review.delete_track()
+        self.assertEqual(deleted, {7})
+        review.refresh_preview.assert_called_once_with()
+        self.assertIn('Ctrl+Z', review.status.get())
+
+    def test_empty_selection_draws_source_frame_without_a_track_marker(self):
+        review = self.review_canvas([False, False])
+        review.point_var = Value('')
+        review.redraw()
+        review.canvas.create_image.assert_called_once()
+        review.canvas.create_oval.assert_not_called()
+        self.assertIn('all tracks deleted', review.canvas.create_text.call_args.kwargs['text'])
+
     def test_render_unchanged_predictions_keeps_loaded_pose_file_without_manual_save(self):
-        from pathlib import Path
         from video_annotation.rgb_tracking.tapnextpp import ROOT
         review = TrackReview.__new__(TrackReview)
         tracks = ROOT/'data/pseudo-ground-truths/point_tracks/example/points.csv'

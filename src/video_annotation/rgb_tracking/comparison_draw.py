@@ -56,8 +56,13 @@ def _shape(stream, prefix, color, alpha, width, points, *, closed=False, solid=F
 _UNIT = np.array([(math.cos(t*math.pi/8), math.sin(t*math.pi/8)) for t in range(16)])
 
 
-def write_layer(stream, path, metadata, categories, width, height, limit, options, *, cancel=None):
+def write_layer(stream, path, metadata, categories, width, height, limit, options, *, cancel=None, output_ticks=None, prepared_boxes=None):
     """Only stored visible samples draw. No lifecycle or interpolation is applied on render."""
+    scale = options.get('overlay_scale', 1.)
+    weight = r'\b1' if options.get('bold_labels') else ''
+    pose_width = scale * options['pose_line_width']
+    halo_width = pose_width + 2 * scale
+    object_width = scale * options['object_line_width']
     geometry = metadata.get('comparison_geometry') is True
     patches = metadata.get('query_patches') or [{} for _ in metadata['point_ids']]
     supports = {i:(query, (patch or {}).get('radius')) for i,query,patch in
@@ -65,7 +70,10 @@ def write_layer(stream, path, metadata, categories, width, height, limit, option
     object_ids = {i for i, cat in categories.items() if cat == 'object_center'}
     colors = {i: ''.join(f'{c:02X}' for c in PALETTE[i % len(PALETTE)]) for i in categories}
     trails = {}
-    if object_ids and not geometry:
+    if prepared_boxes is None and metadata.get('comparison_bbox_policy') and object_ids:
+        from .comparison_boxes import comparison_boxes
+        prepared_boxes, _ = comparison_boxes(path, metadata, categories, width, height, limit=limit, cancel=cancel)
+    if prepared_boxes is None and object_ids and not geometry:
         box_stream = iter(_object_box_groups(path, object_ids))
         boxes = next(box_stream, None)
     else:
@@ -80,25 +88,32 @@ def write_layer(stream, path, metadata, categories, width, height, limit, option
             prior = frame
             if cancel and cancel():
                 raise InterruptedError('Render cancelled')
+            start, end = (frame,frame+1) if output_ticks is None else map(int,output_ticks[frame:frame+2])
+            if start == end and not options['trails']:
+                continue
             while boxes and boxes[0]<frame:
                 boxes = next(box_stream, None)
-            frame_boxes = boxes[1] if boxes and boxes[0]==frame else {}
-            prefix = f'Dialogue: 0,{_clock(frame)},{_clock(frame+1)},label,,0,0,0,,'
+            frame_boxes = (prepared_boxes.get(frame, {}) if prepared_boxes is not None else
+                           boxes[1] if boxes and boxes[0]==frame else {})
+            prefix = f'Dialogue: 0,{_clock(start)},{_clock(end)},label,,0,0,0,,'
             for row in group:
                 ident = next(iter(categories)) if geometry else int(row['point_id'])
                 if ident not in categories:
                     continue
                 category, color = categories[ident], colors[ident]
-                if geometry and not flag(row.get('valid')):
-                    continue
-                x = float(row['center_x' if geometry else 'x'])
-                y = float(row['center_y' if geometry else 'y'])
-                if (not geometry and row['visible'] != '1') or not (0<=x<width and 0<=y<height):
-                    trails.pop(ident,None)
-                    continue
-                xy = np.array([x,y])
+                if prepared_boxes is None or category != 'object_center':
+                    if geometry and not flag(row.get('valid')):
+                        continue
+                    x = float(row['center_x' if geometry else 'x'])
+                    y = float(row['center_y' if geometry else 'y'])
+                    if (not geometry and row['visible'] != '1') or not (0<=x<width and 0<=y<height):
+                        trails.pop(ident,None)
+                        continue
+                    xy = np.array([x,y])
                 if category == 'object_center':
-                    if geometry:
+                    if start == end:
+                        continue
+                    if geometry and prepared_boxes is None:
                         left,top,w,h = [number(row.get('bbox_'+key)) for key in 'xywh']
                         if not np.isfinite([left,top,w,h]).all() or min(w,h)<=0:
                             continue
@@ -107,23 +122,25 @@ def write_layer(stream, path, metadata, categories, width, height, limit, option
                     else:
                         continue
                     right,bottom = left+w-1,top+h-1
-                    _shape(stream,prefix,color,options['object_alpha'],options['object_line_width'],
+                    _shape(stream,prefix,color,options['object_alpha'],object_width,
                            [(left,top),(right,top),(right,bottom),(left,bottom)],closed=True)
-                    tx,ty = left+2,top-15
+                    tx,ty = left+2*scale,top-15*scale
                 else:
                     planar = category == 'planar'
                     opacity = options['pose_alpha'] if planar else options['physical_point_alpha']
-                    radius = 3 if planar else options['physical_point_radius']
+                    radius = scale * (3 if planar else options['physical_point_radius'])
                     if options['trails']:
                         last,trail = trails.get(ident, (None, deque(maxlen=options['trail_length'])))
                         if last!=frame-1:
                             trail.clear()
                         trail.append(xy)
                         trails[ident]=frame,trail
+                        if start == end:
+                            continue
                         if len(trail)>1:
-                            _shape(stream,prefix,color,opacity,1,trail)
+                            _shape(stream,prefix,color,opacity,scale,trail)
                     _shape(stream,prefix,color,opacity,0,xy+radius*_UNIT,closed=True,solid=True)
-                    tx,ty = x+4,y-14
+                    tx,ty = x+4*scale,y-14*scale
                     if planar and options['show_pose'] and flag(row.get('pose_valid') or row.get('valid')):
                         query,r = supports.get(ident,(None,None))
                         angle = number(row.get('rotation_degrees')) if flag(row.get('rotation_valid')) else np.nan
@@ -141,15 +158,15 @@ def write_layer(stream, path, metadata, categories, width, height, limit, option
                             geom = circle_geometry(xy,r,angle-90 if np.isfinite(angle) else None)
                             outline,arrow = geom['outline'],geom['arrow']
                         if options['pose_halo']:
-                            _shape(stream,prefix,'111111',opacity,options['pose_line_width']+2,outline,closed=True)
-                        _shape(stream,prefix,color,opacity,options['pose_line_width'],outline,closed=True)
+                            _shape(stream,prefix,'111111',opacity,halo_width,outline,closed=True)
+                        _shape(stream,prefix,color,opacity,pose_width,outline,closed=True)
                         if np.isfinite(angle):
                             for segment in (arrow[[[0,1],[2,1],[4,3]]] if np.shape(arrow)==(5,2) else arrow):
                                 if options['pose_halo']:
-                                    _shape(stream,prefix,'111111',opacity,options['pose_line_width']+2,segment)
-                                _shape(stream,prefix,color,opacity,options['pose_line_width'],segment)
+                                    _shape(stream,prefix,'111111',opacity,halo_width,segment)
+                                _shape(stream,prefix,color,opacity,pose_width,segment)
                 if category=='planar' and not options['pose_labels']:
                     continue
-                font_size = 14*options['pose_font_scale']/.4 if category=='planar' else 14
-                tx,ty = max(0,min(width-20,round(tx))), max(0,min(height-16,round(ty)))
-                stream.write(prefix + fr'{{\an7\pos({tx},{ty})\fs{font_size:g}\1c&H{color}&}}{ident}' + '\n')
+                font_size = 14 * scale * (options['pose_font_scale'] / .4 if category == 'planar' else 1.)
+                tx,ty = max(0,min(width-round(max(20*scale, .7*font_size*len(str(ident)))),round(tx))), max(0,min(height-round(max(16*scale,font_size)),round(ty)))
+                stream.write(prefix + fr'{{\an7\pos({tx},{ty})\fs{font_size:g}{weight}\bord{scale:g}\1c&H{color}&}}{ident}' + '\n')
