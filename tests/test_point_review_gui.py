@@ -100,7 +100,8 @@ class PointReviewLossTests(unittest.TestCase):
         review.model = SimpleNamespace(input_tracks=tracks, output=None)
         review.require_model = lambda: review.model
         review.last_saved_path, review.show_pose = tracks, Value(True)
-        review.owner = SimpleNamespace(render_options={'pose_alpha':.4}, overlay_fps=120, max_width=1280)
+        review.owner = SimpleNamespace(overlay_fps=120, max_width=1280, capture_render_settings=Mock(
+            return_value=dict(overlay_fps=24, max_width=640, render_options={'pose_alpha':.4})))
         review.save = Mock(side_effect=AssertionError('rendering must not discard saved poses'))
         review.launch_output, review.events = Mock(), Mock()
         review.cancel = SimpleNamespace(is_set=lambda: False)
@@ -109,17 +110,74 @@ class PointReviewLossTests(unittest.TestCase):
             review.render()
             review.launch_output.call_args.args[0]()
         self.assertEqual(render.call_args.args[0], Path(tracks))
-        self.assertTrue(render.call_args.kwargs['render_options']['show_pose'])
+        self.assertEqual(render.call_args.kwargs['fps'], 24)
+        self.assertEqual(render.call_args.kwargs['max_width'], 640)
+        self.assertEqual(render.call_args.kwargs['render_options'], {'pose_alpha':.4, 'show_pose':True})
         review.save.assert_not_called()
 
-    def test_render_snapshot_uses_review_pose_switch_without_mutating_global_settings(self):
+    def test_batch_render_snapshots_current_fields_and_review_pose_switch_before_worker(self):
         review = TrackReview.__new__(TrackReview)
-        review.owner = SimpleNamespace(render_options={'pose_alpha':.4, 'show_pose':False})
+        fields = dict(overlay_fps=None, max_width=960, render_options={'pose_alpha':.4, 'show_pose':False})
+        review.owner = SimpleNamespace(capture_render_settings=Mock(return_value=fields))
+        review.master_dir, review.track_name, review.render_dir = Value("tracks"), Value("corrected/points.csv"), Value("")
+        review.require_idle, review.launch_output, review.cancel = Mock(), Mock(), Mock()
         review.show_pose = Value(True)
-        self.assertEqual(review.render_snapshot(), {'pose_alpha':.4, 'show_pose':True})
-        self.assertFalse(review.owner.render_options['show_pose'])
+        review.batch_output("render")
+        review.owner.capture_render_settings.assert_called_once_with()
+        self.assertFalse(fields["render_options"]["show_pose"])
         review.show_pose.set(False)
-        self.assertFalse(review.render_snapshot()['show_pose'])
+        fields["render_options"]["pose_alpha"] = .8
+        with patch("video_annotation.rgb_tracking.publication.render_named_tracks") as render:
+            review.launch_output.call_args.args[0]()
+        self.assertIsNone(render.call_args.kwargs["fps"])
+        self.assertEqual(render.call_args.kwargs["max_width"], 960)
+        self.assertEqual(render.call_args.kwargs["render_options"], {'pose_alpha':.4, 'show_pose':True})
+
+    def test_invalid_render_settings_do_not_save_dirty_edits(self):
+        review = TrackReview.__new__(TrackReview)
+        review.require_model, review.save, review.launch_output = Mock(), Mock(), Mock()
+        review.owner = SimpleNamespace(capture_render_settings=Mock(side_effect=ValueError("Invalid FPS")))
+        with patch.object(TrackReview, "dirty", new_callable=PropertyMock, return_value=True), \
+                self.assertRaisesRegex(ValueError, "Invalid FPS"):
+            review.render()
+        review.save.assert_not_called()
+        review.launch_output.assert_not_called()
+
+    def test_saving_from_original_requires_consent_and_declining_also_stops_render(self):
+        with TemporaryDirectory() as temp, \
+                patch("video_annotation.rgb_tracking.review_gui.messagebox.askyesno") as confirm, \
+                patch.object(TrackReview, "dirty", new_callable=PropertyMock, return_value=True):
+            for file, mode, folder in (("points.csv", "Named track", "corrected"),
+                                       ("tracks.json", "Separate copy", "manual")):
+                base = Path(temp) / file
+                saved = base.parent / folder / file
+                saved.parent.mkdir()
+                saved.touch()
+                review = TrackReview.__new__(TrackReview)
+                review.model = SimpleNamespace(public_input=base, public_tracks=base, save=Mock(return_value=saved),
+                                               frames=[5], active_point_ids=[1], status="")
+                review.require_model = lambda: review.model
+                review.owner = SimpleNamespace(capture_render_settings=Mock(return_value=dict(
+                    overlay_fps=24, max_width=640, render_options={})))
+                review.save_mode, review.track_name = Value(mode), Value("corrected/points.csv")
+                review.status, review.point_var, review.frame_index = Value(""), Value("1"), 0
+                review.selected_point, review.tail_options = lambda: (1, 0), lambda: ("keep", None)
+                review.load_path, review.seek, review.launch_output = Mock(), Mock(), Mock()
+                review.apply_reacquisition_policy = Mock()
+                confirm.return_value = False
+                review.render()
+                self.assertEqual(confirm.call_args.kwargs["default"], "no")
+                self.assertIn(str(saved), confirm.call_args.kwargs["detail"])
+                review.model.save.assert_not_called()
+                review.load_path.assert_not_called()
+                review.launch_output.assert_not_called()
+                confirm.return_value = True
+                self.assertEqual(review.save(), saved)
+                review.model.save.assert_called_once_with(output=saved, tail="keep", join_frame=None)
+                review.model.public_input = saved
+                confirm.reset_mock()
+                self.assertEqual(review.save(), saved)
+                confirm.assert_not_called()
 
     def review_canvas(self, visible, original_visible=None):
         review = TrackReview.__new__(TrackReview)
@@ -146,7 +204,8 @@ class PointReviewLossTests(unittest.TestCase):
         review.redraw()
         review.canvas.create_oval.assert_not_called()
         review.canvas.create_line.assert_not_called()
-        self.assertEqual(review.canvas.create_text.call_count, 1)  # Top status only.
+        labels = {call.kwargs["text"] for call in review.canvas.create_text.call_args_list}
+        self.assertEqual(labels, {"Source frame 3 · track 7 · manual"})
 
     def test_recovered_point_trails_start_after_latest_loss_and_native_stays_ended(self):
         review = self.review_canvas([True, True, False, True, True], [True, True, False, False, False])
@@ -162,7 +221,8 @@ class PointReviewLossTests(unittest.TestCase):
         review.redraw()
         self.assertEqual(review.canvas.create_oval.call_count, 1)
         review.canvas.create_line.assert_not_called()
-        self.assertEqual(review.canvas.create_text.call_count, 2)
+        labels = {call.kwargs["text"] for call in review.canvas.create_text.call_args_list}
+        self.assertEqual(labels, {"7", "Source frame 2 · track 7 · manual"})
 
     def test_grace_applies_to_model_and_future_runs_without_overlay_fps(self):
         review = TrackReview.__new__(TrackReview)

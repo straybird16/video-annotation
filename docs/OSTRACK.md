@@ -1,90 +1,133 @@
-# OSTrack boxes and object review
+# Track and correct object boxes
 
-An optional native acceleration guard stops jumped objects before state updates;
-existing point/box tracks also support separate correction proposals. See
-[Jump guard](JUMP_GUARD.md) for CLI/GUI controls and source patch installation.
+You can draw boxes, review saved predictions and render overlays with the
+[CPU installation](INSTALLATION.md). Add OSTrack to follow a rectangle
+through a video. A saved mask works too. The app takes its tight bounding
+box if no box is present, so you can track it without running SAM.
 
 ## Installation
 
-The box adapter uses a separate Conda environment named `ostrack`.
-Install [OSTrack](https://github.com/botaoye/OSTrack/tree/33b5e12586216b7fd0e95d255bd01ba44cbec759)
-in `<models-root>/OSTrack` using the upstream setup instructions. Configure
-the upstream test environment and its `save_dir`. The default parameters
-are `vitb_384_mae_ce_32x4_ep300`. Place the matching model under
-`<save_dir>/checkpoints/train/ostrack/vitb_384_mae_ce_32x4_ep300/OSTrack_ep0300.pth.tar`.
-Use the optional [guard patch](JUMP_GUARD.md#native-source-patch) only if you
-want the native acceleration limit. Launch the GUI in `video-annotation`.
+The editor runs in `video-annotation`. It starts a separate process in
+the `ostrack` Conda environment for GPU inference.
 
-## Tracking
+1. Place the [pinned OSTrack checkout](https://github.com/botaoye/OSTrack/tree/33b5e12586216b7fd0e95d255bd01ba44cbec759)
+   in `<models-root>/OSTrack`. See [model locations](OPTIONAL_MODELS.md)
+   for the parent directory.
+2. Follow the setup instructions at that revision to create the `ostrack`
+   environment and configure its test settings, including `save_dir`.
+3. Download the checkpoint for `vitb_384_mae_ce_32x4_ep300`. Its path
+   relative to `save_dir` must be
+   `checkpoints/train/ostrack/vitb_384_mae_ce_32x4_ep300/OSTrack_ep0300.pth.tar`.
+4. Activate `video-annotation` and launch `video-annotate` from your workspace.
 
-Track saved box/mask references from the workspace root.
+Open **Settings → Model parameters and motion**, select `ostrack` under
+**Edit settings for** and click **Settings…**. You can change
+`repo`, `parameters`, `conda_env`,
+`conda_executable` and `threads` (one CPU thread by default). The CLI
+accepts the same keys in a JSON object via `--tracker-options options.json`.
+If the worker cannot locate `conda.sh`, set `conda_executable` to the full
+path of your Conda executable.
+
+The [native jump guard](JUMP_GUARD.md) is optional and off by default.
+Apply its source patch before setting a positive `center_acceleration_limit`
+or passing `--max-acceleration`. Guarded runs have separate output folders.
+You can also propose a cutoff for an existing track without the patch.
+
+## Track a box
+
+1. In **References**, pick the first frame where the object is clear. Choose
+   **Object box**, drag across the object and select **Save references**.
+2. In **Track**, choose **Current video**, check **Object boxes** and set
+   **Model** to `ostrack`. Choose **Start tracking** or **Track + render**.
+3. Open **Review → Object tracks → Bounding boxes**. Check the first
+   occlusion or abrupt movement. OSTrack can keep predicting a box after
+   an object disappears. A reported box alone cannot establish visibility.
+
+For masks saved as separate regions, open **References → SAM masks**, save
+any drafts and use the OSTrack button for the current video or **OSTrack queued / all**.
+For multiple videos, see the [queue and review guide](USAGE.md).
+
+## Run from the terminal
+
+From your workspace, replace `demo` with your folder. The following
+command also writes a box overlay at 120 FPS.
 
 ```bash
 conda activate video-annotation
-video-annotate process --source-dir data/videos/rgb/my_collection --tracker ostrack
+video-annotate process --source-dir data/videos/rgb/demo \
+  --tracker ostrack --overlay --overlay-fps 120
 ```
 
-Add `--overlay --overlay-fps 120` for a portable box overlay. To render saved
-tracks without inference, use the same command with `--render-only`; saved
-`corrected/tracks.json` is preferred. The explicit OSTrack selection bypasses
-category routing and processes every saved box/mask prompt, skipping points
-without either. Reference starting frames and point IDs are preserved.
+The explicit CLI tracker looks for saved boxes and masks across categories,
+including separate SAM regions. It skips points without either. Each object
+starts on its own reference frame and tracks forward. The worker decodes
+the video once and shares one network across independent object states.
+Point IDs are preserved. Separate SAM regions receive unused point IDs and
+keep their original region IDs in the metadata.
 
-The adapter activates the separate named **ostrack** conda environment in a child
-process. Install the upstream checkout/checkpoint under the configured models
-root. In the main GUI choose **Track → Model → ostrack**; its settings expose `repo`,
-`parameters`, `conda_env`, `conda_executable` and CPU `threads` (default 1).
-Use `--tracker-options options.json` for the same CLI options. SAM annotation also
-has **Track boxes: OSTrack** and **OSTrack queued / all** buttons; save drafts
-first. SAM inference is not required when a reference box or saved mask exists.
+**Existing predictions** require confirmation in the editor or `--force`
+on the CLI before replacement. OSTrack archives the previous prediction.
+Check older corrections against the new run before using them.
 
-A missing box is computed as the tight axis-aligned **XYWH** rectangle of the
-saved mask. One network is shared across independent native object states, and
-each video is decoded once. Tracking starts each object at its own reference
-frame and runs forward. Native OSTrack does not provide calibrated visibility
-or confidence here: a finite predicted box is not proof the object is visible.
-Use review anchors to mark occlusions/endings.
-
-## Files and merging
-
-- References: `data/reference/rgb/<video-key>/points.csv` plus metadata/masks;
-  saved SAM ROI references are also discovered.
-- Prediction: `data/pseudo-ground-truths/point_tracks/<video-key>/ostrack/tracks.json`.
-- Corrections: `ostrack/corrected/tracks.json`, keeping originals unchanged.
-- Overlay: `outputs/videos/point_tracks/<video-key>/ostrack/boxes.mp4`.
-- Worker log/profile: `outputs/runs/point_tracks/<video-key>/ostrack/`.
-
-`<video-key>` is the exact path relative to `data/videos/rgb`, including the
-filename extension; opening a parent or child folder does not change storage.
-The public JSON stores per-track metadata and timestamped box samples, with
-reference-mask assets kept separately. It does not depend on temporary CSV/text.
-
-The annotation workflow merges native per-object text files automatically. It
-checks IDs, starts, exact frame coverage, boxes and unchanged input hashes,
-verifies JSON against every native box, then deletes only the listed text parts.
-Failed merges retain inputs. Completed matching runs are reused; `--force`
-archives a prior result before rebuilding. A retained job can be merged manually:
+To render saved results without inference, use `--render-only`. This
+prefers saved corrections when available.
 
 ```bash
-video-annotate merge-boxes --manifest data/path/.ostrack-SIGNATURE/job.json
-# Add --keep-parts to retain verified native text files.
+video-annotate process --source-dir data/videos/rgb/demo \
+  --tracker ostrack --render-only --overlay-fps 120
 ```
 
-## Review object track
+## Correct a box
 
-The combined GUI tab **Review → Object tracks** contains **Bounding boxes**
-and **Masks / SAM** views. Load the current video's boxes or browse `tracks.json`.
-Normal dragging moves a box; **Draw / resize box by dragging** replaces its
-extent. Numeric XYWH and **Set box** provide exact edits. Releasing outside
-the image clips the endpoint; changing source frame cancels the gesture. Amber
-shows the correction and dashed cyan preserves the original comparison.
+![Bounding box review with a manual rectangle around a sailboat](images/box-review.png)
 
-Box review reuses point review's frame navigation, zoom/pan, trails, tune interval,
-visible/occluded anchors, multiple-anchor deletion, whole-track deletion, undo,
-tail stop/keep/reconnect, save-as/named corrections, rendering and ready export.
-Box centers and dimensions interpolate between visible manual anchors; explicit
-hidden boundaries remain hidden. A final occluded **Stop** anchor excludes that
-frame and all later samples while keeping preceding data. Shortcuts include
-Left/Right for label steps, comma/period for one frame, Ctrl+S to save, Ctrl+Z to
-undo, and Delete/Backspace for selected anchors. Native SAM mask review remains
-in the second view.
+*The synthetic example has one box anchor at frame 12. Enter bounds above the
+image or redraw the rectangle on the video.*
+
+In **Bounding boxes**, choose the saved model or use **Browse…** to open
+`tracks.json`. Select the object ID. A dashed cyan rectangle shows the
+original box and amber shows the correction.
+
+| Task | Action |
+| --- | --- |
+| Move a box | Drag it with drawing mode off. |
+| Resize or replace it | Enable **Draw / resize box by dragging** and drag opposite corners. |
+| Enter exact bounds | Set the top-left X and Y, width and height in displayed source pixels, then choose **Set box**. |
+| Mark an occlusion | Select the relevant anchors and choose **Mark occluded**. |
+| End a track | Place an occluded anchor on the first frame to exclude. Under **Correction, display and export options**, choose **Stop track**. |
+| Save a separate copy | Choose **Save corrections** or press **Ctrl+S**. Use **Save as…** for a named version. |
+
+Check the interpolated center and size between visible anchors. The setting
+under **After last manual label** affects all tracks with anchors. Use
+**←** and **→** to move by **Step**, or comma and period for individual
+frames. **Ctrl+Z** undoes an edit. **Delete** removes selected anchors.
+For mask pixels, switch to **Masks / SAM**.
+
+## Files and recovery
+
+For `data/videos/rgb/demo/clip.mp4`, the video key is
+`demo/clip.mp4`. Selecting a different queue folder keeps the
+same [file locations](FORMATS.md).
+
+| Contents | Workspace path |
+| --- | --- |
+| References and mask assets | `data/reference/rgb/<video-key>/` |
+| Predictions | `data/pseudo-ground-truths/point_tracks/<video-key>/ostrack/tracks.json` |
+| Default corrections | `corrected/tracks.json` beside the prediction |
+| Box overlay | `outputs/videos/point_tracks/<video-key>/ostrack/boxes.mp4` |
+| Worker log and profile | `outputs/runs/point_tracks/<video-key>/ostrack/` |
+
+OSTrack merges the per-object text files automatically. It checks IDs,
+starts, frame coverage and box values against the exported JSON, then
+checks that the inputs stayed unchanged before removing the temporary
+parts. Failed merges retain the inputs.
+
+If a failed job has complete parts, substitute its manifest path below.
+Omit `--keep-parts` to remove the parts after a successful merge.
+
+```bash
+run=data/pseudo-ground-truths/point_tracks/demo/clip.mp4/ostrack
+video-annotate merge-boxes --manifest "$run/.ostrack-SIGNATURE/job.json" --keep-parts
+```
+
+[Back to Video Annotation](../README.md)

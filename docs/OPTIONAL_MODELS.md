@@ -1,65 +1,82 @@
 # Optional models
 
-KLT, manual annotation/correction and rendering need no model packages. The
-named `video-annotation` conda environment is shared across checkouts. Keep
-upstream sources and weights outside the application repository; installed
-editable sources must remain available after installation.
+The [core installation](INSTALLATION.md) covers manual annotation, KLT
+tracking, corrections and MP4 export on CPU. Install only the model you
+need for the next step.
 
-`models.json` records the inspected source pins. These instructions reproduce
-that stack, rather than selecting the latest upstream revisions. The tested GPU
-runtime uses Python 3.12, PyTorch 2.10.0/torchvision 0.25.0 with CUDA 12.8.
-Choose an appropriate PyTorch wheel for the target machine if it differs.
+| To do this | Choose | Runtime |
+| --- | --- | --- |
+| Follow a physical landmark | [TAPNext++](#tapnext) | CUDA by default, CPU option |
+| Track a mask from clicks or an exact drawn region | [SAM2.1](#sam21) | CUDA by default, CPU option |
+| Segment an object with text, clicks or a box | [SAM3.1](#sam31) | CUDA with bfloat16 |
+| Follow a rectangle or the bounds of a saved mask | [OSTrack](OSTRACK.md) | Separate `ostrack` environment |
+
+## Shared setup for TAPNext++ and SAM
+
+Run these commands from the Video Annotation repository root. The examples
+use Git and curl. Keep model sources and weights outside the application
+repository. [models.json](../models.json) lists the source revisions,
+directory names and checkpoint paths.
 
 ```bash
 conda activate video-annotation
 export VIDEO_ANNOTATION_MODELS="$HOME/.cache/video-annotation/models"
 mkdir -p "$VIDEO_ANNOTATION_MODELS"
-python -m pip install torch==2.10.0 torchvision==0.25.0 \
-  --index-url https://download.pytorch.org/whl/cu128
 ```
 
-The model root can instead point at an existing compatible installation, such as
-the original Event workspace's `src/rgb_trackers`. No copying is necessary.
-Persist its location for future named-environment sessions if desired:
+If you already have compatible models, set `VIDEO_ANNOTATION_MODELS` to their
+parent folder and skip the corresponding downloads. Keep editable checkouts
+in place. Use `--models-root DIR` for a single run. With neither setting,
+the app looks for `src/rgb_trackers/` in the workspace first, then uses the
+cache location above.
+
+To remember the model root across terminals, run the following once and
+reactivate the environment.
 
 ```bash
 conda env config vars set -n video-annotation \
   VIDEO_ANNOTATION_MODELS="$VIDEO_ANNOTATION_MODELS"
+conda activate video-annotation
 ```
 
-Reactivate the environment after setting persistent variables. Run the remaining
-commands from this application's repository root so local dependency/patch paths
-resolve correctly. Installs below are optional; install only needed models.
-
-## SAM3.1
+Install PyTorch once in `video-annotation`. This example uses the CUDA 12.8
+build. Choose a matching wheel index for your system, such as
+`https://download.pytorch.org/whl/cpu` for CPU-only use.
 
 ```bash
-git clone https://github.com/facebookresearch/sam3.git "$VIDEO_ANNOTATION_MODELS/sam3"
-git -C "$VIDEO_ANNOTATION_MODELS/sam3" checkout f1647e8d0c1d280991f4d1b7d974c2704537fe66
-git -C "$VIDEO_ANNOTATION_MODELS/sam3" apply "$PWD/patches/sam31-native-inference.patch"
-python -m pip install -c requirements/models-constraints.txt -r requirements/sam31.txt
-python -m pip install --no-build-isolation -c requirements/models-constraints.txt \
-  -e "$VIDEO_ANNOTATION_MODELS/sam3"
+python -m pip install torch==2.10.0 torchvision==0.25.0 \
+  --index-url https://download.pytorch.org/whl/cu128
 ```
 
-The supplied patch retains the existing fixes for native inference/export,
-CPU-history state devices and long-run behavior. Model construction disables
-FlashAttention3, real RoPE and compilation by default in this adapter. Obtain
-SAM3.1 checkpoint access from the upstream provider and download its actual
-multiplex weights (not the original SAM3 image-model weights):
+## TAPNext++
+
+The adapter imports the TAPNet checkout directly. These commands install
+the default 512-pixel model.
 
 ```bash
-hf auth login
-hf download facebook/sam3.1 sam3.1_multiplex.pt config.json \
-  --local-dir "$VIDEO_ANNOTATION_MODELS/checkpoints/sam3.1"
+git clone https://github.com/google-deepmind/tapnet.git "$VIDEO_ANNOTATION_MODELS/TAPNextPP"
+git -C "$VIDEO_ANNOTATION_MODELS/TAPNextPP" checkout 730cda1c730877cfedbe01bf87fb1cadb78a565d
+python -m pip install -r requirements/tapnextpp.txt
+mkdir -p "$VIDEO_ANNOTATION_MODELS/checkpoints/tapnextpp"
+curl -fL https://storage.googleapis.com/gresearch/tapnextpp/tapnextpp_512.ckpt \
+  -o "$VIDEO_ANNOTATION_MODELS/checkpoints/tapnextpp/tapnextpp_512.ckpt"
 ```
 
-The inspected checkpoint SHA-256 is
-`0567debeec80ba4ac6369540c6c248025283cb3ff2b92827509e57e2b3541cb6`.
-Source, weights and accounts remain under their upstream terms; see
-[retained notices](../LICENSES/SAM3.txt).
+Run `video-annotate check` to load the model and report its configuration.
+For CPU inference, add `--device cpu` to both the check and tracking commands.
+In **Track**, select **3D points** and set **Model** to `tapnextpp`. The
+tracker uses point coordinates only.
+
+For `--resolution 256`, download the matching `tapnextpp_ckpt.pt` listed
+in [models.json](../models.json). The file includes SHA-256 hashes for both
+weights. Both models predict on a 256-unit grid. The app converts
+those coordinates to the displayed video orientation and resolution.
 
 ## SAM2.1
+
+Choose SAM2.1 to start from an exact binary mask. The app supplies oriented
+JPEG frames and handles small-component cleanup, so you can skip building
+the optional CUDA extension.
 
 ```bash
 git clone https://github.com/facebookresearch/sam2.git "$VIDEO_ANNOTATION_MODELS/sam2"
@@ -71,22 +88,50 @@ curl -fL https://dl.fbaipublicfiles.com/segment_anything_2/092824/sam2.1_hiera_l
   -o "$VIDEO_ANNOTATION_MODELS/checkpoints/sam2.1/sam2.1_hiera_large.pt"
 ```
 
-This adapter supplies displayed JPEG frames, so the legacy native MP4 decoder
-is unnecessary. Optional compiled CUDA cleanup kernels are not required by the
-application's connected-component cleanup.
+From your workspace, run `video-mask annotate --tracker sam21`. Add
+`--device cpu` for CPU inference. Select **Initialization → exact** to
+use the region you draw, or keep **infer** to estimate its outline.
 
-## TAPNext++
+## SAM3.1
+
+Get access to [facebook/sam3.1](https://huggingface.co/facebook/sam3.1)
+before downloading weights. This adapter requires the **multiplex**
+checkpoint and a CUDA GPU with bfloat16 support. Use SAM2.1 for exact mask
+initialization.
+
+Apply the [included patch](../patches/sam31-native-inference.patch) once
+to the pinned checkout. It fixes prediction export and handling of tracking
+history stored on CPU. The adapter disables FlashAttention 3, real RoPE and
+model compilation.
 
 ```bash
-git clone https://github.com/google-deepmind/tapnet.git "$VIDEO_ANNOTATION_MODELS/TAPNextPP"
-git -C "$VIDEO_ANNOTATION_MODELS/TAPNextPP" checkout 730cda1c730877cfedbe01bf87fb1cadb78a565d
-python -m pip install -r requirements/tapnextpp.txt
-mkdir -p "$VIDEO_ANNOTATION_MODELS/checkpoints/tapnextpp"
-curl -fL https://storage.googleapis.com/gresearch/tapnextpp/tapnextpp_512.ckpt \
-  -o "$VIDEO_ANNOTATION_MODELS/checkpoints/tapnextpp/tapnextpp_512.ckpt"
+git clone https://github.com/facebookresearch/sam3.git "$VIDEO_ANNOTATION_MODELS/sam3"
+git -C "$VIDEO_ANNOTATION_MODELS/sam3" checkout f1647e8d0c1d280991f4d1b7d974c2704537fe66
+git -C "$VIDEO_ANNOTATION_MODELS/sam3" apply "$PWD/patches/sam31-native-inference.patch"
+python -m pip install -c requirements/models-constraints.txt -r requirements/sam31.txt
+python -m pip install --no-build-isolation -c requirements/models-constraints.txt \
+  -e "$VIDEO_ANNOTATION_MODELS/sam3"
 ```
 
-The adapter loads this checkout directly; no separate TAP environment is needed.
-The 256-input alternative and both checkpoint hashes are recorded in models.json.
-Its native output coordinates remain in 256-space even with 512-input frames;
-the adapter preserves that conversion and displayed-video orientation.
+Use the Hugging Face CLI with the account that has access.
+
+```bash
+hf auth login
+hf download facebook/sam3.1 sam3.1_multiplex.pt config.json \
+  --local-dir "$VIDEO_ANNOTATION_MODELS/checkpoints/sam3.1"
+sha256sum "$VIDEO_ANNOTATION_MODELS/checkpoints/sam3.1/sam3.1_multiplex.pt"
+```
+
+The reference SHA-256 for the multiplex weights is
+`0567debeec80ba4ac6369540c6c248025283cb3ff2b92827509e57e2b3541cb6`.
+
+From your workspace, run `video-mask annotate --tracker sam31`. If GPU
+memory is tight, `--state-device cpu` moves tracking history to host memory.
+Inference still runs on the GPU.
+
+See the [mask guide](MASKS.md) for prompts and review, the
+[jump guard](JUMP_GUARD.md) for saved tracks, and the
+[project overview](../README.md) for other workflows. Model sources and
+weights remain subject to their upstream terms. See the retained notices
+for [TAPNet](../LICENSES/TAPNET.txt), [SAM2](../LICENSES/SAM2.txt) and
+[SAM3](../LICENSES/SAM3.txt).

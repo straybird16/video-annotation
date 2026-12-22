@@ -1,168 +1,191 @@
-# Workspace and file contracts
+# Workspace and file formats
 
-The **Track** view keeps predictions by video and model under
-`data/pseudo-ground-truths/point_tracks/<video-key>/`. Point models save
-`points.csv` plus metadata. A feature-type subfolder separates overlapping
-runs. OSTrack saves `ostrack/tracks.json`, and SAM object runs use
-`categorized/<sam-version>/tracks.json`. Corrections are separate by default.
+To reopen a saved track, choose the prediction or correction named
+**`points.csv`** or **`tracks.json`**. Keep the neighboring `points.json` with
+each CSV. It holds metadata that the reader needs to identify the video,
+interpret coordinates and load masks.
 
-## Unified JSON tracks
+## Find a video's files
 
-The CLI with `--by-category` writes **`categorized/tracks.json`**, one public file for
-planar, physical and object-center tracks. `kind` is `rgb_track_collection`, schema1.
-Shared source/coordinate/lifetime/provenance metadata lives in `metadata`. Each
-entry in `tracks` stores its `point_id`, category, properties, backend and reference
-once, plus `columns` and typed `samples` arrays. Samples include source `frame`,
-`timestamp_us`, center `x/y`, visibility, score and available pose/full-H values.
-Optional missing values are JSON `null`, never NaN. Per-ID lifetimes/gaps are kept.
+The workspace defaults to the directory where you launch `video-annotate`.
+Use `--workspace DIR` or `VIDEO_ANNOTATION_WORKSPACE` to select another one.
+Relative file arguments still start from the shell's current directory.
 
-Reference `point_labels` may also contain optional `preferred_tracker`:
-`"klt-template"` or `"tapnextpp"` for planar/physical points; absence/`"auto"`
-uses category defaults. Objects use the chosen box model or a saved `"sam"` preference. The
-preference stays once per track in public JSON, survives correction/CSV views,
-and does not change category, ID, starting frame, patch or mask. `backend` records
-the model actually used, independently of semantic category. Legacy
-`native/planar` and `native/physical` folder names identify KLT/TAP execution
-buckets; their contents can include overrides from either point category.
+A **video key** keeps the source filename, extension and folder structure.
+Selecting a different queue or parent folder leaves the key unchanged.
 
-Timestamps use the source video's presentation timeline in microseconds. If that
-timeline is unavailable, nominal source-FPS timing is explicitly flagged as inferred;
-these timestamps do not claim an event-camera or monitor playback clock.
+| Source in the workspace | Video key |
+| --- | --- |
+| `data/videos/rgb/demo/clip.mp4` | `demo/clip.mp4` |
+| `data/videos/clip.mp4` | `_data/videos/clip.mp4` |
+| `data/videos/demo/clip.mov` | `_data/videos/demo/clip.mov` |
 
-Object-center samples have a `mask` cell pointing to a separate native per-frame
-NPZ, with its format and native object ID (and ROI ID for SAM2). Masks are not
-embedded/repeated in JSON. All dependencies are data-local and relative to the
-JSON file. Reference masks describe initial support; sample masks describe actual
-per-frame segmentation.
+For videos under `data/videos/rgb/`, remove that prefix. For other sources
+under `data/`, prefix the data-relative path with `_data/`.
 
-Review/correction, point/pose rendering, pose refinement, named batch rendering
-and ready exports accept JSON and retain the format. Existing CSV inputs remain
-readable. Legacy algorithms use deterministic disposable CSV views below
-`.track-json/`; public correction provenance points to the original JSON, not
-that cache. New native point runs and masks stay separate intermediates. Do not
-hand-edit or publish compatibility views as authoritative labels.
+| What you need | Where to look |
+| --- | --- |
+| Saved references and prompts | `data/reference/rgb/<video-key>/` |
+| Point, box and categorized predictions | `data/pseudo-ground-truths/point_tracks/<video-key>/` |
+| Native SAM masks for one region | `data/pseudo-ground-truths/<video-key>/<tracker>/roi_<id>/track/` |
+| Point and box previews | `outputs/videos/point_tracks/<video-key>/` |
+| SAM and pose previews | `outputs/videos/rgb_masks/<video-key>/` and `outputs/videos/point_pose/<video-key>/` |
+| [Comparison page](USAGE.md#compare-saved-tracks) | `outputs/videos/point_tracks/comparisons/index.html` |
 
-Export an existing CSV without tracking with
-`video-annotate export-json --tracks PATH/points.csv --output PATH/tracks.json`.
-Choose a filename other than the CSV's existing `points.json` metadata sidecar.
+Keep videos, annotations and every dataset dependency together under `data/`.
+Asset paths resolve relative to the file containing them. Previews and run logs
+belong in `outputs/`. Dataset JSON cannot depend on them. Configure optional
+models separately with `--models-root` or `VIDEO_ANNOTATION_MODELS`.
 
-The configured workspace contains dataset dependencies in `data/` and final
-videos/logs in `outputs/`. Dataset metadata may not reference `outputs/`. Model
-sources/checkpoints are configured separately with `--models-root` or
-`VIDEO_ANNOTATION_MODELS`; they are never part of a dataset export.
+## References
 
-Storage uses one fixed **video key**: the exact source path relative to
-`data/videos/rgb`, including every directory and the filename extension. For
-`data/videos/rgb/my_collection/ball_02/ball_02.mp4`, the key is
-`my_collection/ball_02/ball_02.mp4` and references use:
+For `data/videos/rgb/demo/clip.mp4`, the reference folder can contain these files.
 
 ```text
-data/reference/rgb/my_collection/ball_02/ball_02.mp4/
+data/reference/rgb/demo/clip.mp4/
   points.csv
   points.json
-  points.masks/<content-hash>.png
+  points.masks/<hash>.png
   masks/<roi_id>/reference.json
   masks/<roi_id>/mask.png
 ```
 
-Selecting a parent or child source folder changes the queue, never these paths.
-Same stems in different folders or extensions remain distinct. Sources elsewhere
-under workspace `data/` use `_data/<data-relative-path>` as their key.
-Legacy flattened central references, `<video>.points.json`, `ROI/<id>` and
-`<video>.rois/<id>` remain readable. Canonical files take precedence; conflicting
-legacy histories require explicit migration/review rather than silent overwrite.
-Preserved `alternates/`, `legacy/` and `history/` folders are not active references.
-New saves use the canonical location above.
+The reference CSV holds one starting observation per ID. The first six columns
+are required. When any reference has a box, the file includes all four box
+columns. Rows without a box leave those cells empty.
 
-Point reference CSV columns are `frame,point_id,x,y,radius,mask`. Coordinates and
-radii are native displayed-image pixels; frame indices are zero-based and may
-differ between points. Normalized reference dictionaries expose aligned
-`point_frames`; the CSV remains authoritative. The JSON sidecar records source
-paths, a fixed RGB/data anchor, dimensions and orientation, without duplicating
-point rows. Optional masks are
-full-frame binary PNGs referenced relative to the CSV. New videos start at ID zero. Existing sparse IDs survive edits. Saved track IDs remain fixed across frames, including visibility gaps.
-`video-annotate reindex` migrates older labels across references, predictions,
-corrections and point poses together, with adjacent `.pre-reindex` backups and
-`id_reindex` provenance. It invalidates old opaque inference/refinement cache
-signatures rather than claiming they were recomputed; no model is run.
+```csv
+frame,point_id,x,y,radius,mask,bbox_x,bbox_y,bbox_w,bbox_h
+0,0,140,85,24,,,,,
+12,3,300,160,50,,260,130,80,60
+```
 
-The point-reference sidecar optionally holds aligned `point_labels`, for example
-`[{"category":"planar","properties":["partial_occlusion","shadows"]}]`.
-Categories are `planar`, `physical`, `object_center` and legacy/default `unassigned`.
-Labels follow CSV row order and stable IDs through frame drafts, deletion and Undo;
-the original six CSV columns remain readable. Masked references also store
-`bbox_x,bbox_y,bbox_w,bbox_h`, the tight axis-aligned integer XYWH bounds of
-all saved foreground pixels, including disconnected components. Manually drawn boxes use the same fields without requiring a mask. Boxes use half-open pixel support; one pixel
-has width/height 1. SAM ROI JSON records use the equivalent `bbox_xywh` list.
-Boxes are derived without moving the query point or changing its circle/mask. Prediction sidecars preserve the labels.
-Categorized exports additionally identify each row's `category` and `backend`;
-native per-frame SAM masks remain separate data dependencies. See
-[routing and confidence rules](USAGE.md#first-session).
+| Field | Meaning |
+| --- | --- |
+| `frame` | Zero-based source frame where this reference starts. Different IDs may start on different frames. |
+| `point_id` | Stable, nonnegative ID within the video. New IDs start at zero. Gaps in the numbering are valid. |
+| `x`, `y`, `radius` | Center and circle radius in displayed source pixels, after applying video orientation. Zoom and preview size do not affect them. |
+| `mask` | Relative path to an optional full-frame binary PNG. The point editor clips saved foreground to the patch circle. |
+| `bbox_x`, `bbox_y`, `bbox_w`, `bbox_h` | Top-left position, width and height in source pixels. A box can be drawn directly or fitted to a mask. |
 
-Point predictions mirror RGB folders under
-`data/pseudo-ground-truths/point_tracks/<video-key>/<tracker>/`, with a motion
-subfolder for non-similarity models. For example,
-`.../my_collection/ball_02/ball_02.mp4/klt-template/adaptive/points.csv`.
-Files include `points.csv`, its JSON metadata and optional quality diagnostics.
-CSV rows identify source `frame`, stable `point_id`, `x`, `y`, `visible` and
-`quality_score` (KLT) or `visibility_logit` (TAPNext++). Track metadata stores
-aligned `query_frames`; legacy `query_frame` is their minimum. Each point's H
-maps from its own query frame, and no CSV row precedes that start. Versioned
-lifetime metadata declares each point's retained end; never
-assume every ID has a row until video EOF. Use the shared `point_groups` reader
-with metadata. Corrected tracks keep source frame IDs and sparse manual-anchor
-provenance, without inheriting original pose/fit confidence for corrected rows.
+The `rgb_point_reference` sidecar stores source information, dimensions,
+orientation and optional `point_labels` in CSV row order. Each label has a
+`category` (`planar`, `physical`, `object_center` or `unassigned`), a list of
+`properties` and an optional `preferred_tracker`. Automatic routing accepts
+`klt-template` or `tapnextpp` for point types and `sam` for object centers.
+An omitted preference or `auto` uses the defaults. The track's `backend` tells
+you which model ran. See [feature selection and tracking](USAGE.md).
 
-SAM predictions mirror RGB folders under
-`data/pseudo-ground-truths/<video-key>/<tracker>/roi_<id>/track/`
-(or an explicitly grouped run). Native per-frame mask arrays, metadata and
-derived box/circle geometry remain data-local. Grouping computation never merges
-object identity. Corrected masks are saved separately beside `track/`.
+### Fit reference boxes
 
-Overlay videos use the same complete video key under
-`outputs/videos/point_tracks/<video-key>/<tracker>/` or
-`outputs/videos/rgb_masks/<video-key>/<tracker>/`. Point overlays are `points.mp4`
-inside the corresponding optional motion/correction folder; SAM overlays retain
-independent ROI names or a combined preview. Overlays use H.264 MP4, YUV420 and faststart.
-Rendering may filter visibility/trails, but never changes source coordinates or
-timing. Portable GUI session JSON stores settings, not model binaries or tracks.
+A mask-derived box encloses every saved foreground pixel, including disconnected
+regions. It uses half-open bounds, so a single pixel gives width and height 1.
+SAM region metadata stores the same values as `bbox_xywh`.
 
-Point-patch pose refinement saves `refined-<method>/refinement.json` and
-`refined-<method>/point_<ID>/pose.csv` plus `pose.json` beside the input point
-CSV. Original and corrected inputs therefore have separate default pose folders.
-Each row retains absolute source frame, point ID and source-time timestamp;
-invalid input gaps/fits are flagged and ended points have no frozen pose tail.
-`scale` is fitted similarity scale, distinct from `bbox_scale`; the exported
-circle follows the selected query, with radius equal to its saved patch radius
-times fitted scale. `rotation_valid` gates arrows/evaluation separately from
-center/scale validity. Overlays mirror the source track hierarchy under
-`outputs/videos/point_pose/`; dataset metadata does not reference them.
-
-Point-pose refinements additionally retain `pose.raw.csv` before the final gap
-sweep. Final `pose.csv` keeps raw `fit_valid`/`rotation_fit_valid` and independently
-marks usable `valid`/`rotation_valid`, component interpolation flags and
-`pose_source`. Inferred components have no fabricated fit scores. Original/recent
-candidate scale/rotation, scores, per-component original weights, disagreement
-and recovery flags are included. Interpolation never bridges source-hidden
-points or extends their retained lifetimes.
-
-Geometric methods also export `h00..h22`, mapping initialized-reference source
-pixels to current source pixels. `homography_valid` identifies measured warps;
-interpolation of center/angle/scale never fabricates H. Rotation and
-`similarity_scale` summarize the local Jacobian at the query, not a global
-homography rotation/zoom. Circle overlays are local summaries. Native candidate
-NCC/gain, fallback/reason and solver costs are retained; KLT uses inlier ratios.
-The optional `anchored` method alone uses original-biased fusion fields.
-
-## Fit reference boxes
-
-Mask saves automatically include their tight box. **Fit box to mask** in the SAM
-and patch editors previews the box without replacing the mask prompt. Backfill
-existing saved masks without inference:
+New mask saves include the box. To backfill older masks, preview the changes
+from the workspace root and inspect the report before running the second command.
 
 ```bash
+video-annotate fit-boxes --reference-root data/reference/rgb --dry-run
 video-annotate fit-boxes --reference-root data/reference/rgb
 ```
 
-Use `--dry-run` to preview. Changed files are backed up with a summary under
-`outputs/runs/reference_boxes_<time>/`; repeated runs are idempotent.
+The command uses saved masks without loading a model. It preserves centers,
+radii, IDs and mask pixels. Check `summary.json` for errors and `backup/` for
+previous versions of changed files under `outputs/runs/reference_boxes_<time>/`.
+
+## Predictions and corrections
+
+These examples are relative to `data/pseudo-ground-truths/point_tracks/<video-key>/`.
+
+| Run | Saved track |
+| --- | --- |
+| KLT-template with adaptive motion | `klt-template/adaptive/points.csv` |
+| TAPNext++ | `tapnextpp/points.csv` |
+| [OSTrack](OSTRACK.md) | `ostrack/tracks.json` |
+| SAM objects from **Track** | `categorized/sam31/tracks.json` or `categorized/sam21/tracks.json` |
+| CLI `process --by-category` | `categorized/tracks.json` for the selected categories |
+
+Similarity runs omit the motion folder. **Track** can add a feature folder
+such as `physical/` before `points.csv` when a model handles a different
+feature type or an existing run needs to stay separate. The model folders
+under `categorized/native/` hold intermediate results. Use the public
+collection to identify categories and backends.
+
+Corrections normally go in `corrected/` beside the prediction and retain the
+input format. Manual edits record sparse anchors and their source prediction.
+Changed centers or visibility invalidate the old pose and fit on those rows.
+Keep the original prediction with its corrections. Replacing it can break the
+recorded source links. Native SAM corrections sit beside `track/` and grouped
+runs retain separate object IDs.
+
+### Point CSV and sidecar
+
+Prediction rows contain `frame`, `point_id`, `x`, `y`, `visible` and a score
+such as `quality_score` or `visibility_logit`. KLT can also save a quality CSV,
+pose flags and a three-by-three warp in `warp_h00` through `warp_h22`.
+[Pose refinement](POSE_REFINEMENT.md) writes a separate `refined-<method>/`
+folder beside the input.
+
+The `rgb_point_tracks` sidecar aligns `query_frames` with `point_ids`.
+`query_frame` is the earliest start. Each ID has its own reference frame,
+visibility gaps and ending. Read `track_policy` for per-ID ends. A final stored
+row can differ from the last visible row. Join samples by **source frame and ID**,
+never by row position.
+
+### Unified JSON tracks
+
+`tracks.json` is a schema version 1 `rgb_track_collection`. Shared `metadata`
+records the video, coordinates, timing, lifetime policy and provenance. Each
+entry of `tracks` stores one `point_id`, label, backend, `reference`, `columns`
+and `samples`. Match each sample to **that track's** column list. For example,
+this snippet reads the first sample of each nonempty track from an OSTrack run.
+
+```python
+from pathlib import Path
+from video_annotation.rgb_tracking.track_json import load_tracks_json
+
+run = Path('data/pseudo-ground-truths/point_tracks/demo/clip.mp4/ostrack')
+collection = load_tracks_json(run / 'tracks.json')
+for track in collection['tracks']:
+    if track['samples']:
+        row = dict(zip(track['columns'], track['samples'][0]))
+        print(track['point_id'], row['frame'], row['x'], row['y'])
+```
+
+- Every sample includes `frame`, `timestamp_us`, `x`, `y` and `visible` (0 or 1).
+  Frames increase within each ID. Missing optional values use JSON `null`.
+- `timestamp_us` follows source presentation time from the first presented
+  frame. A fallback to nominal source FPS sets `metadata.timestamps_inferred`
+  to `true`. Preview FPS is independent of this clock.
+- `reference.patch.mask` identifies initial support when present. A SAM sample's
+  `mask` links to a per-frame NPZ by `path`, `format` and native `object_id`,
+  plus `roi_id` for SAM2. Keep the referenced assets with the collection.
+
+To export an existing prediction without tracking, choose a fresh filename
+under `data/`. Reserve `points.json` for the original CSV sidecar.
+
+```bash
+run=data/pseudo-ground-truths/point_tracks/demo/clip.mp4/klt-template/adaptive
+video-annotate export-json --tracks "$run/points.csv" --output "$run/tracks.json"
+```
+
+Review, rendering and refinement accept the collection directly. Some readers
+create disposable CSV copies under `.track-json/`. Edit and share the public
+files and their data dependencies.
+
+## Older workspaces
+
+The reader recognizes older reference layouts, including `<video>.points.json`
+and `<video>.rois/`. New saves use the stable video key. Resolve conflicts
+between old references before saving. Folders named `alternates/`, `legacy/`
+and `history/` are excluded from active reference discovery.
+
+Sparse IDs need no cleanup. For legacy CSV sets that require compact IDs,
+inspect `video-annotate reindex --dry-run` first. `reindex` creates adjacent
+`.pre-reindex` backups and updates recognized references, CSV tracks,
+corrections and linked poses. **It skips public `tracks.json` collections
+and computes mappings per file.** Avoid it when files use different ID subsets
+or a JSON collection must stay aligned. Existing MP4 labels remain unchanged.
+
+[Annotation workflow](USAGE.md) · [Project overview](../README.md)

@@ -243,7 +243,9 @@ def run_tracking(processor, plan, *, overwrite=False, mode='track', overlay_fps=
         points.set_backend(*original)
     if errors and not results:
         raise ValueError(f"Tracking failed: {errors[0]['error']}")
-    summary = f'{len(results)} model runs saved, {len(skipped)} videos skipped, {len(errors)} errors'
+    summary = (f"{len(results)} model run{'s' if len(results) != 1 else ''} saved, "
+               f"{len(skipped)} video{'s' if len(skipped) != 1 else ''} skipped, "
+               f"{len(errors)} error{'s' if len(errors) != 1 else ''}")
     if errors:
         summary += f" · {errors[0]['error']}"
     return dict(output=summary, results=results, skipped=skipped, errors=errors)

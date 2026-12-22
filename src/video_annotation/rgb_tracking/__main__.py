@@ -381,6 +381,9 @@ def resolve_session_args(args, argv):
             setattr(args, key, value[key])
         args._render_options = value['render_options']
         args._category_tracking = value.get('category_tracking')
+        if args.command == 'annotate' and not {'--source-dir', '--no-recursive'} & explicit:
+            args._video_selection = value.get('video_selection')
+            args._track_view = value.get('track_view')
         args._session_tap_options = value['tap_options']
         if args.tracker == 'tapnextpp':
             for key, setting in value['tap_options'].items():
@@ -499,9 +502,9 @@ def track(args):
 def folder_command(args):
     from .annotations import PointController, discover_videos, reference_path
     from .workflow import Processor
+    from .tapnextpp import ROOT
     options, tap = tracking_configuration(args)
     if getattr(args, "_workspace_relative_source", False):
-        from .tapnextpp import ROOT
         args.source_dir = ROOT / args.source_dir
     skipped = []
     videos = discover_videos(args.source_dir, not args.no_recursive, skipped)
@@ -516,7 +519,11 @@ def folder_command(args):
                           reacquire_seconds=.5 if args.reacquire_seconds is None else args.reacquire_seconds)
     if args.command == "annotate":
         from .labeler import PointLabeler
-        PointLabeler(PointController(videos, args.frame, default_radius=options.get("patch_radius",32),
+        from .video_browser import VideoSelection
+        selection = getattr(args, '_video_selection', None)
+        if selection:
+            library = VideoSelection.from_session(videos, selection, ROOT)
+        app = PointLabeler(PointController(videos, args.frame, default_radius=options.get("patch_radius",32),
                                     source_dir=args.source_dir, recursive=not args.no_recursive), processor,
                      track=args.track or args.overlay, overlay=args.overlay,
                      overlay_fps=args.overlay_fps, max_width=args.max_width,
@@ -524,7 +531,14 @@ def folder_command(args):
                      mask_alpha=getattr(args, 'mask_alpha', .3),
                      mask_visible=getattr(args, 'mask_visible', True),
                      render_options=rendering_configuration(args),
-                     category_tracking=category_configuration(args)).run()
+                     category_tracking=category_configuration(args))
+        if selection:
+            app.video_toolbar.selection = library
+            if library.selected != app.controller.video:
+                app.select_video(library.selected)
+            app.video_toolbar.refresh()
+        app.tracking_view.restore(getattr(args, '_track_view', None))
+        app.run()
     else:
         routing = category_configuration(args)
         if routing.pop('enabled') and processor.backend != 'ostrack':

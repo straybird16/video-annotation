@@ -1,102 +1,88 @@
 # Video Annotation
 
-[GitHub](https://github.com/straybird16/video-annotation)
+Click a landmark, mark a textured patch or draw a box. Track it through a
+video, correct the frames where it drifts and compare the results in a browser.
+A short clip and a CPU are enough for your first patch track.
 
-A desktop GUI and batch CLI for point/patch tracking, SAM mask and OSTrack box tracking,
-manual correction, point-patch pose refinement and compressed MP4 overlays. Point and object annotations have
-separate views and persistent IDs. KLT and manual drawing run on CPU; SAM2.1,
-SAM3.1 and TAPNext++ load only when requested.
+[Install](docs/INSTALLATION.md) · [Follow the walkthrough](docs/USAGE.md) · [Correct a track](docs/REVIEW.md) · [Compare videos](docs/USAGE.md#compare-saved-tracks) · [Use the CLI](docs/COMMANDS.md)
 
-## Install and launch
+![References view with the lighthouse lamp selected, two window patches and the patch radius control](docs/images/reference.png)
+
+*The editor shows the active feature type. Here the lamp is track 0. Its
+circle marks the pixels the patch tracker can use. The harbor is a synthetic
+scene created for this guide.*
+
+## Open your first video
+
+From a terminal with Conda, install the desktop app on Linux.
 
 ```bash
+git clone https://github.com/straybird16/video-annotation.git
+cd video-annotation
 conda env create -f environment.yml
 conda activate video-annotation
 python -m pip install --no-deps -e .
-
-video-annotate
 ```
 
-Place a video in `./data/videos/` before launching. To open another project,
-run `video-annotate --choose-workspace` and select the folder containing
-`data/videos`. [Installation and optional models](docs/INSTALLATION.md)
+Put a short clip in `my-project/data/videos/rgb/demo/clip.mp4`.
+Run the command below and select **my-project** in the folder picker.
+You can keep the app and your videos on separate drives.
+
+```bash
+video-annotate --choose-workspace
+```
+
+Already in your project folder? Run `video-annotate`. By default the app
+looks under `./data/videos/`. See [installation and troubleshooting](docs/INSTALLATION.md)
+for a permanent workspace or a custom model folder.
 
 ## First track
 
-1. In **References**, choose a frame, select **Planar patch** and click
-   a textured spot. Use **3D point** for a landmark or **Object box** to
-   drag a rectangle. Save all types together with **Save references**.
-2. In **Track**, choose **Current video**, check just **Planar patches**
-   and select **Start tracking** for a CPU-only first run. For a batch,
-   add videos to the queue and select the types and models to run.
-   Confirm before replacing existing predictions.
-3. In **Review**, choose **Point tracks** or **Object tracks**. Use
-   **Single track** for optional auto-advance. Save corrections separately.
-4. In **Render**, select videos and versions, then **Render selected**.
-   You can compare originals and saved edits without running a model.
+1. **References** → **Planar patch**. Click a recognizable detail, such as
+   a window corner. Choose **Save references**.
+2. **Track** → **Current video**. Check only **Planar patches**. Leave
+   **Model** on **By feature type** and choose **Start tracking**.
+3. **Review** → **Point tracks**. Choose the KLT track. Press **→** to
+   move by the displayed step or **.** to advance one frame. If the point
+   slips, place it back on the detail and choose **Save corrections**.
+4. **Render**. Select the clip, check **Original predictions** and any
+   saved versions you want to compare, then **Render selected**.
+   Click **Open comparisons** to play the results together.
 
-Press **F1** for the [quick guide](src/video_annotation/guides/QUICK_START.md).
-In review, arrows move by the **Step** value and comma or period moves one frame.
-See [box tracking](docs/OSTRACK.md) and [rendering](docs/USAGE.md#compare-saved-tracks).
+Press **F1** in the app for the [quick guide](src/video_annotation/guides/QUICK_START.md).
+Model-generated tracks are estimates. Save edits separately so you can always
+check the prediction against the original video.
 
-## Workspace
+## Choose a workflow
 
-The workspace is a **data location**, independent of the installed source code.
-It defaults to the current directory. `--workspace` or
-`VIDEO_ANNOTATION_WORKSPACE` selects it. Inputs/references/predictions live under
-its `data/`; final videos and diagnostics live under its `outputs/`. File
-arguments remain relative to the current working directory unless absolute.
-An existing Event workspace works directly; no video or annotation migration is
-required. A standalone workspace needs only its own `data/` folder.
+| What you want to follow | Start here | Model for automatic tracking |
+| --- | --- | --- |
+| A textured surface moving together | [Planar patches](docs/USAGE.md#place-references) | KLT-template, included |
+| A specific physical landmark | [3D points](docs/USAGE.md#place-references) | [TAPNext++](docs/OPTIONAL_MODELS.md#tapnext) |
+| An object's location and size | [Object boxes](docs/OSTRACK.md) | [OSTrack](docs/OSTRACK.md#installation) |
+| The outline of an object | [Masks](docs/MASKS.md) | [SAM2.1 or SAM3.1](docs/OPTIONAL_MODELS.md) |
 
-References live under `data/reference/rgb/`, model-generated GT under
-`data/pseudo-ground-truths/point_tracks/` and comparison videos under
-`outputs/videos/point_tracks/comparisons/`. The CLI requires `--force` to
-replace an existing prediction.
+You can draw references, review saved tracks and render comparisons without
+installing the optional models.
 
-## Common commands
+## Find your work
 
-Run these from the workspace root, after activating `video-annotation`:
+| Contents | Under the workspace |
+| --- | --- |
+| Starting points, boxes and masks | `data/reference/rgb/` |
+| Point and box predictions and edits | `data/pseudo-ground-truths/point_tracks/` |
+| Native mask predictions | `data/pseudo-ground-truths/<video-key>/` |
+| Comparison player | `outputs/videos/point_tracks/comparisons/index.html` |
 
-```bash
-# Label points/patches, optionally run tracking and make overlays.
-video-annotate annotate --source-dir data/videos/rgb/my_collection --track --overlay
-
-# Track saved references in a folder using the session's saved settings.
-video-annotate process --config session.json --overlay
-
-# Clean existing originals and corrections on disk; preserve pre-cleanup backups.
-video-annotate clean --master data/pseudo-ground-truths/point_tracks/my_collection \
-  --reacquire-seconds 0.5
-
-# Render saved predictions, preferring corrected tracks; no inference.
-video-annotate process --source-dir data/videos/rgb/my_collection \
-  --tracker klt-template --motion-model adaptive --render-only --overlay-fps 120
-
-# Refine saved/corrected point patches into center, rotation and scale.
-video-annotate refine --tracks data/pseudo-ground-truths/point_tracks/SEQUENCE/klt-template/adaptive/corrected/points.csv --overlay
-
-# Separate SAM object annotation view/CLI (optional models required for inference).
-video-mask annotate --source-dir data/videos/rgb/my_collection --tracker sam31
-```
-
-`python -m video_annotation` is equivalent to `video-annotate`;
-`python -m video_annotation masks` is equivalent to `video-mask`.
-Use each command's `--help` for its options.
-
-- [Annotation, correction and batch workflow](docs/USAGE.md)
-- [Point-patch pose refinement and timing](docs/POSE_REFINEMENT.md)
-- [Reference/track formats and workspace layout](docs/FORMATS.md)
-- [KLT algorithm and parameter explanations](src/video_annotation/guides/KLT_PARAMETERS.md)
-- [Optional model installation and revisions](docs/OPTIONAL_MODELS.md)
-- [Extraction provenance and upstream notices](PROVENANCE.md)
+[File formats and IDs](docs/FORMATS.md) · [KLT parameters](src/video_annotation/guides/KLT_PARAMETERS.md) · [Pose refinement](docs/POSE_REFINEMENT.md) · [Jump guard](docs/JUMP_GUARD.md)
 
 ## Development
+
+Run the small synthetic tests from the repository root in the activated
+environment. Video export uses FFmpeg. The GUI needs a display.
 
 ```bash
 python -m unittest discover -s tests -t . -v
 ```
 
-Tests use small synthetic arrays/videos and do not load model weights. Tk needs
-a desktop for interactive annotation; FFmpeg/ffprobe must be on `PATH` for video
-probing and MP4 export. The core environment contains both.
+[Milestones](HISTORY.md) · [Provenance and upstream notices](PROVENANCE.md)

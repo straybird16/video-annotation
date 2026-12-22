@@ -1,5 +1,10 @@
 # Milestones
 
+- 2026-12-21 · Codex and independent reviewers. Added the illustrated
+  [desktop walkthrough](docs/USAGE.md) and [review guide](docs/REVIEW.md).
+  The editor offers a workspace picker for empty libraries, restores Track
+  choices and checks before replacing a different saved correction.
+
 - 2026-12-21 · Codex and independent reviewers. Added feature-specific
   references, scoped tracking with overwrite confirmation, single-track
   correction with optional auto-advance and saved-version rendering.

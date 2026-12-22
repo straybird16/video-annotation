@@ -28,7 +28,7 @@ PARAMETER_HELP = {
     'min_foreground_fraction': 'Minimum fraction of original foreground evidence required by the occlusion check, in (0,1]; default 0.5. Lower values permit more partial foreground.',
     'center_smoothing': 'Fast-policy only: reduce small accepted center jitter using source-pixel motion uncertainty. Accuracy retains the dense subpixel optimum and uses the motion prior only as a fit seed.',
     'center_smoothing_px': 'Source-pixel range used to smooth small center jitter; default 2 pixels. Larger values smooth more, independently of overlay resolution or FPS.',
-    'reacquire_seconds': 'Maximum source-video seconds after first loss for native tracker recovery. Default 0.5; zero ends immediately. Lost points are hidden and unrecovered tails are omitted from new predictions.',
+    'reacquire_seconds': 'How long a bounded track may recover after loss, in source seconds. Default 0.5. Zero stops immediately. TAPNext++ keeps native reappearances.',
     'motion_model': 'Patch geometry: adaptive (default) upgrades only with evidence; fixed similarity, affine or homography are also available.',
     'motion_gate': 'Enable source-time prediction/regularization. Combined uses a bounded soft acceleration-change penalty across all eight DOFs; accuracy/fast retain the earlier hard pose-innovation gate. Domain/geometry limits always apply.',
     'motion_sigma': 'Temporal innovation limit in uncertainty standard deviations; default 4. Larger values tolerate larger motion surprises.',
@@ -141,7 +141,7 @@ def _normalize(value):
     keys = {'kind', 'schema_version', 'source_dir', 'recursive', 'frame', 'tracker',
             'tracker_options', 'tap_options', 'batch_size', 'max_frames', 'overlay_fps', 'max_width',
             'mask_color', 'mask_alpha', 'mask_visible', 'render_options', 'reacquire_seconds', 'video_selection',
-            'category_tracking'}
+            'category_tracking', 'track_view'}
     if set(value)-keys:
         raise ValueError(f'Unknown session setting: {", ".join(sorted(set(value)-keys))}')
     if value.get('kind') != 'rgb_point_tracking_session' or value.get('schema_version') != 1:
@@ -174,13 +174,14 @@ def _normalize(value):
                              frame=frame, overlay_fps=fps, max_width=width,
                              mask_color=color, mask_alpha=alpha, mask_visible=visible,
                              render_options=value.get('render_options'),
-                             video_selection=value.get('video_selection'), category_tracking=value.get('category_tracking'))
+                             video_selection=value.get('video_selection'), category_tracking=value.get('category_tracking'),
+                             track_view=value.get('track_view'))
 
 
 def settings_snapshot(processor, *, overlay_fps=120, max_width=1280,
                       source_dir=None, recursive=True, frame=0,
                       mask_color='#45b8e8', mask_alpha=.3, mask_visible=True,
-                      render_options=None, video_selection=None, category_tracking=None):
+                      render_options=None, video_selection=None, category_tracking=None, track_view=None):
     from .render_options import normalize_render_options
     options = dict(processor.backend_options)
     if processor.backend in ('klt', 'klt-affine', 'klt-template'):
@@ -206,6 +207,13 @@ def settings_snapshot(processor, *, overlay_fps=120, max_width=1280,
                                scope=video_selection.get('scope', 'all')))
         selection = dict(queued=[_portable(item) for item in candidate.queued], scope=candidate.scope,
                          selected=_portable(target) if target else None)
+    if track_view is not None:
+        if (not isinstance(track_view, dict)
+                or track_view.get("scope") not in ("Current video", "Queue", "All videos")
+                or track_view.get("objects") not in ("ostrack", "sam31", "sam21")
+                or not isinstance(track_view.get("unassigned"), bool)
+                or not isinstance(track_view.get("legacy_only"), bool)):
+            raise ValueError("Invalid saved Track view settings")
     from .category_tracking import normalize_options
     return {'kind': 'rgb_point_tracking_session', 'schema_version': 1,
             'source_dir': _portable(ROOT/Path(source_dir)) if source_dir is not None else None,
@@ -216,7 +224,7 @@ def settings_snapshot(processor, *, overlay_fps=120, max_width=1280,
             'overlay_fps': overlay_fps, 'max_width': max_width,
             'mask_color': mask_color, 'mask_alpha': mask_alpha, 'mask_visible': mask_visible,
             'render_options': normalize_render_options(render_options), 'video_selection': selection,
-            'category_tracking': normalize_options(category_tracking)}
+            'category_tracking': normalize_options(category_tracking), 'track_view': track_view}
 
 
 def save_settings(path, value):

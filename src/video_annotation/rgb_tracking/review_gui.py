@@ -14,6 +14,7 @@ except ImportError:  # Pure cache/navigation helpers remain usable without Tk.
     tk = ttk = filedialog = messagebox = None
 
 from .annotations import DisplayTransform
+from .ui import canvas_label
 from .viewport import CanvasNavigation
 from .tapnextpp import ROOT, contained_path, video_frames
 
@@ -937,8 +938,8 @@ class TrackReview(ttk.Frame if ttk is not None else object):
             if visible[self.frame_index, point_column] or (selected and self.drag_xy is not None):
                 point = self.drag_xy if selected and self.drag_xy is not None else xy[self.frame_index, point_column]
                 px, py = self.transform.to_canvas(*point)
-                self.canvas.create_text(px+9, py-9, text=str(point_id), fill="#ffffff", anchor="sw", font="TkDefaultFont")
-        self.canvas.create_text(8, 8, text=f"Source frame {frame} · track {identity} · {labels[self.frame_index, column]}",
+                canvas_label(self.canvas, px+9, py-9, text=str(point_id), fill="#ffffff", anchor="sw", font="TkDefaultFont")
+        canvas_label(self.canvas, 8, 8, text=f"Source frame {frame} · track {identity} · {labels[self.frame_index, column]}",
             fill="white", anchor="nw", font="TkDefaultFont")
 
     def load_pose_preview(self):
@@ -970,15 +971,25 @@ class TrackReview(ttk.Frame if ttk is not None else object):
 
     def save(self, output=None):
         model = self.require_model()
+        if output is None:
+            from .publication import _name
+            mode = SAVE_MODES[self.save_mode.get()]
+            name = self.track_name.get().strip() if mode == "named" else "manual/points.csv"
+            base = model.public_tracks
+            output = base.parent / _name(name, json_base=base.suffix.lower() == ".json")
+        output = Path(output).expanduser().resolve()
+        existing = output if output.exists() else output.with_suffix(".json")
+        if output != model.public_input and existing.is_file():
+            if not messagebox.askyesno(
+                    "Replace saved corrections?", "These edits will replace a different saved version.",
+                    detail=f"{existing}\n\nChoose No to keep it and use Save as… to make a new copy.",
+                    parent=self, icon="warning", default="no"):
+                self.status.set("Save cancelled. Your edits are still open.")
+                return None
         self.apply_reacquisition_policy(announce=False)
         tail, join = self.tail_options()
         frame, point = int(model.frames[self.frame_index]), self.selected_point()[0]
-        mode = SAVE_MODES[self.save_mode.get()] if output is None else "copy"
-        if output is None:
-            from .publication import save_review
-            output = save_review(model, mode=mode, name=self.track_name.get().strip(), tail=tail, join_frame=join)
-        else:
-            output = model.save(output=output, tail=tail, join_frame=join)
+        output = model.save(output=output, tail=tail, join_frame=join)
         # Reopen the saved artifact so the view and the next save share the
         # same immutable base while retaining the selected source frame/point.
         self.load_path(output, confirm=False)
@@ -993,11 +1004,12 @@ class TrackReview(ttk.Frame if ttk is not None else object):
         use_json = model.public_input.suffix.lower() == '.json'
         filename = filedialog.asksaveasfilename(parent=self, title="Save edited copy under data",
             initialdir=model.public_tracks.parent/"manual", initialfile="tracks.json" if use_json else "points.csv",
-            defaultextension=".json" if use_json else ".csv", filetypes=[("Tracks", "*.json *.csv")])
+            confirmoverwrite=False, defaultextension=".json" if use_json else ".csv", filetypes=[("Tracks", "*.json *.csv")])
         return self.save(filename) if filename else None
 
     def render(self):
         model = self.require_model()
+        settings = self.render_snapshot()
         # Unchanged predictions can render directly; saved corrections preserve
         # fitted H on unchanged rows and invalidate only changed geometry.
         tracks = self.save() if self.dirty else Path(self.last_saved_path or model.input_tracks)
@@ -1006,21 +1018,20 @@ class TrackReview(ttk.Frame if ttk is not None else object):
         root = ROOT/"data/pseudo-ground-truths/point_tracks"
         relative = tracks.relative_to(root if tracks.is_relative_to(root) else ROOT/"data")
         output = ROOT/"outputs/videos/point_tracks"/relative.with_suffix(".mp4")
-        fps, max_width = getattr(self.owner, "overlay_fps", None), getattr(self.owner, "max_width", 1280)
-        options = self.render_snapshot()
         def work():
             from .render import render_tracks
-            return render_tracks(tracks, output, fps=fps, max_width=max_width, render_options=options,
+            return render_tracks(tracks, output, **settings,
                 cancel=self.cancel.is_set, progress=lambda message: self.events.put(("progress", message)))
         self.launch_output(work, f"Rendering corrected MP4: {output}")
 
     def render_snapshot(self):
-        """Export the review's pose visibility with shared appearance settings."""
-        options = deepcopy(getattr(self.owner, 'render_options', None) or {})
+        """Validate the current fields on the Tk thread before saving or rendering."""
+        fields = self.owner.capture_render_settings()
+        options = deepcopy(fields["render_options"])
         switch = getattr(self, 'show_pose', None)
         if switch is not None:
             options['show_pose'] = bool(switch.get())
-        return options
+        return dict(fps=fields["overlay_fps"], max_width=fields["max_width"], render_options=options)
 
     def choose_folder(self, variable, title):
         self.require_idle()
@@ -1035,12 +1046,10 @@ class TrackReview(ttk.Frame if ttk is not None else object):
             raise ValueError("Choose a master source folder and relative track name")
         if kind == "render":
             destination = self.render_dir.get().strip()
-            fps, max_width = getattr(self.owner, "overlay_fps", None), getattr(self.owner, "max_width", 1280)
-            options = self.render_snapshot()
+            settings = self.render_snapshot()
             def work():
                 from .publication import render_named_tracks
-                return render_named_tracks(master, name, destination or None, fps=fps, max_width=max_width,
-                    render_options=options, cancel=self.cancel.is_set,
+                return render_named_tracks(master, name, destination or None, **settings, cancel=self.cancel.is_set,
                     progress=lambda message: self.events.put(("progress", message)))
         else:
             destination = self.ready_dir.get().strip()

@@ -1,38 +1,45 @@
 # KLT settings reference
 
-Combined tracking predicts all eight query-local homography components:
-translation XY, rotation, log scale, two log-strain/shear terms and two
-radius-normalized perspective terms. The first two observations have zero
-acceleration; accepted measurements then learn source-time velocity and
-acceleration separately per component. Angle differences wrap across ±180°.
-Rejected candidates do not alter this history.
+Start with **klt-template**, **combined** and **adaptive** motion. Track a short clip before changing a setting. Compare the same difficult frames after each change.
 
-`combined_motion_weight` caps acceleration-change cost at **0.03 NCC**. It ranks
-candidate fits before selection and replaces the combined policy's hard temporal
-innovation gate; stronger image evidence can override it. A separate
-`motion_still_bonus=0.01` gently favors no motion/deformation from the last pose.
-`motion_gate=false` disables these motion priors. The earlier `accuracy`/`fast`
-policies retain their previous temporal behavior; `center_smoothing` is fast-only.
+In **Settings**, expand **Model parameters and motion**. Hover over a label for its meaning. To return here, open **Save & next options and session files → KLT parameter guide**. Use **A+** or **A−** to change the guide's text size.
 
-`prediction_fast_threshold=0.99` accepts a predicted/stationary warp before LK
-or iterative fitting when masked normalized correlation is high. Zero disables
-early acceptance. Domain, geometry, foreground, visibility and appearance-update
-checks still apply. With `prediction_search_enabled=true`, strong nearby matches
-use native local subpixel fitting; weaker priors batch-score nearby changes in
-every active motion component on cached coarse samples. The bank radius grows
-quadratically with the score deficit, followed by bounded full-resolution fitting.
-Adaptive perspective promotion still needs independent support; explicit
-homography mode and established projective motion predict/search both perspective
-components. This is a local search; broad recovery
-remains opt-in. A high NCC is not an identity guarantee or a probability.
+## What to adjust first
 
-Use **Step limit multiplier** and **Total limit multiplier** in KLT Settings
-(JSON: `step_limit_multiplier`, `total_limit_multiplier`, both default **1**).
-Existing individual limits remain base values. Scale/anisotropy ratios use
-`base^multiplier`, angles/distances/shear multiply directly, and perspective uses
-`1-(1-base)^multiplier` capped at 0.95. Step scaling also affects displacement and
-registration-correction limits. Total scaling applies only to accumulated bounds.
-The runtime resolves multipliers once and saves actual bounds in provenance.
+| Symptom | First check |
+| --- | --- |
+| Patch slips onto the background | In References, resize the circle or mask out the background. The saved radius overrides the new-point default. |
+| Track ends on a fast turn | Check the step limit. Raise it slightly if adjacent frames really differ that much. |
+| Track ends after sustained zoom | Check the total limit relative to the first frame. |
+| Point vibrates on a repeating pattern | Pick a more distinctive patch. Then try a small increase in `combined_motion_weight`. |
+| Good center but missing rotation | Inspect the visible texture. The tracker can keep a reliable center even when shape is uncertain. |
+| Need a smoother output curve | Try `output_smoothing_seconds` on a copy. Inspect real changes of direction at source speed. |
+
+## How the tracker works
+
+KLT estimates how small textured regions move. The `klt` variant checks whether optical flow goes back to the starting location. `klt-affine` fits a shared motion to several features. `klt-template` also aligns patch pixels to check for drift.
+
+In combined mode, sparse matches propose a motion. Dense fitting compares the patch with its original appearance and can use an accepted recent appearance. A homography (H) describes a perspective warp. Adaptive motion uses a more complex warp only when the image supports it.
+
+The patch is a circle intersected with any foreground mask. Explicit masks use foreground pixels during fitting and exclude the mask boundary from reference gradients. Corner counts and LK windows control sparse proposals. An almost flat mask may contain too little detail to fit.
+
+The query center follows the warp. Rotation can keep the bottom of a rolling wheel nearly still while its center moves. Include only parts of the patch that share that motion.
+
+## Motion prediction and matching
+
+NCC means normalized cross-correlation. A high value indicates visual similarity. Repeating patterns can still give a good match at the wrong location.
+
+The combined policy predicts eight components of the warp. These are X and Y translation, rotation, log scale, two strain and shear terms and two perspective terms normalized by the radius. Acceleration starts at zero. After two observations the tracker uses accepted measurements to estimate changes in velocity. Rejected candidates leave that history intact.
+
+`combined_motion_weight` caps the acceleration penalty at **0.03 NCC** by default. Stronger visual evidence can outweigh it. The `motion_still_bonus` of 0.01 slightly favors staying still. Set `motion_gate=false` to disable these priors. The separate `center_smoothing` control applies to the fast policy.
+
+A predicted or stationary warp with NCC at least `prediction_fast_threshold` (0.99) can skip optical flow and iterative fitting. Geometry, appearance and visibility checks still apply. Zero disables this shortcut.
+
+When `prediction_search_enabled` is on, weaker matches trigger a wider local search. The tracker scores nearby motions at coarse resolution before fitting the best at full resolution. Adaptive perspective changes require independent support. Broad recovery is a separate option.
+
+## Step and total motion limits
+
+Use **Step limit multiplier** and **Total limit multiplier** in KLT Settings (JSON: `step_limit_multiplier`, `total_limit_multiplier`, both default **1**). Existing individual limits remain base values. Scale/anisotropy ratios use `base^multiplier`, angles/distances/shear multiply directly, and perspective uses `1-(1-base)^multiplier` capped at 0.95. Step scaling also affects displacement and registration-correction limits. Total scaling applies only to accumulated bounds. The runtime resolves multipliers once and saves actual bounds in provenance.
 
 | Limit | Default step | Default accumulated |
 |---|---:|---:|
@@ -43,90 +50,19 @@ The runtime resolves multipliers once and saves actual bounds in provenance.
 | Normalized perspective | 0.15 | 0.6 |
 | Extra corner displacement / radius | 0.5 | 2 |
 
-For example, step multiplier **2** permits scale **1/1.44–1.44** and rotation
-**±10°**; **0.5** permits **1/√1.2–√1.2** and **±2.5°**. At twice the source FPS,
-0.5 is a useful starting point for similar physical motion, not an automatic
-guarantee. View FPS does not change source-time prediction. Explicit limits in
-older saved presets remain explicit; load the current combined preset for this
-default set. These defaults are engineering bounds, not data-fitted guarantees.
+For example, step multiplier **2** permits scale **1/1.44–1.44** and rotation **±10°**; **0.5** permits **1/√1.2–√1.2** and **±2.5°**. At twice the source FPS, 0.5 is a useful starting point for similar physical motion. View FPS does not change source-time prediction. Explicit limits in older saved presets remain explicit. Load the current combined preset for this default set. These defaults are engineering bounds.
 
-`klt` follows local texture with pyramidal Lucas–Kanade flow and forward/backward
-checks. `klt-affine` fits geometric motion to several support features.
-`klt-template` defaults to **combined**: full KLT/RANSAC proposals seed dense
-original-reference fitting, conditional homography and accepted recent fallback.
-Reliable sparse motion plus consecutive-frame appearance can retain centers when
-pose is uncertain, without publishing H or updating templates. Source-time
-velocity/acceleration prediction supplies a soft center/shape prior; strong image
-evidence overrides it. Stable template admission prevents a single accepted
-jitter measurement from immediately entering recent appearance. The saved circle
-and optional foreground mask define the fit support.
+## Recovery and visibility
 
-Set `tracking_policy=accuracy` for the preceding dense policy or `fast` for the
-earlier sparse-KLT/correlation cascade. The policy and `dense_*` controls apply only to `klt-template` with
-`template_mode=correlation`; `template_mode=legacy_ecc` retains the older periodic
-iterative-registration route. Broad center/pose recovery remains optional and
-off by default. With `recovery_enabled`, bounded top-K candidates receive fine
-alignment after a weak local fit. Similarity, affine and homography remain
-selectable; adaptive permits a supported upgrade to the configured maximum model.
-A passing score does not certify correct object correspondence or absolute accuracy.
+With `template_mode=correlation`, the `combined` policy uses `dense_iterations` for dense fits. The older `accuracy` and `fast` policies remain available. Fast masked proposals use `registration_iterations` and `registration_epsilon`. Choose `template_mode=legacy_ecc` only for the older periodic registration route.
 
-The shared patch-hybrid path applies motion scoring and geometry/appearance
-acceptance before committing a pose, recent appearance or motion history. Motion controls use source-video
-time; they are separate from loss/reacquisition and final gap interpolation.
-The pose method selector also exposes `patch_hybrid`, using the shared patch
-tracker instead of a second independent refinement engine.
-Joint map recovery starts with 9 similarity shapes, then expands to the default
-81 affine shapes; 729 permits the optional full projective bank. This budget is
-per reference/seed. Only bounded top-K peaks receive fine fitting. In pose
-settings use **Joint shape bank budget** or CLI `--search-shapes 729`; KLT settings
-store the same budget as `correlation_max_shapes`.
+Broad recovery is off by default. Enabling it allows an extra search after a weak local fit. A larger `correlation_max_shapes` can include perspective candidates at extra cost. Only the strongest distinct candidates receive fine alignment.
 
-The shared `reacquire_seconds` runtime setting defaults to 0.5 source-video
-seconds (CLI `--reacquire-seconds`); zero ends a track immediately. It limits native
-recoveries such as TAPNext++ provides; template KLT can try bounded patch recovery
-during that window when recovery is enabled. Definite occlusion stops the track
-by default and never triggers search. Lost markers
-are hidden and unrecovered prediction tails are omitted. See
-[loss and reacquisition](../../../docs/USAGE.md).
-
-Each labeled point uses its circle intersected with an optional foreground mask.
-Explicit masks use direct inverse-compositional Lucas–Kanade alignment: the
-previous and current patches are compared only on foreground samples, transported
-through the candidate warp. Reference gradients exclude the mask boundary.
-Narrow masks do not need six complete LK feature windows. Unmasked circles use
-sparse LK for proposals; the combined and accuracy policies also densely fit their foreground.
-Window/pyramid/corner and RANSAC settings below control sparse proposals.
-Flat or geometrically ambiguous masks can still fail initialization.
-
-Support moves according to the full fitted warp, not the average feature
-translation. A rolling wheel's contact region may be almost stationary while
-its center translates: rotation plus translation permits both motions. The
-query center is projected through the fitted warp. A single warp still cannot
-represent mixed moving wheel/road/background pixels or arbitrary nonrigid motion.
-
-Combined and accuracy use `dense_iterations` for their local dense fits. The fast
-policy uses `registration_iterations` / `registration_epsilon` for foreground-only
-masked proposals, followed by the same correlation guard and recovery as unmasked
-patches. Fast adaptive masked updates start with similarity; stronger models need
-supported improvement. Masked diagnostics report actual
-photometric support and residuals instead of corner/FB counts. Larger patches
-can help texture but may mix objects; start with useful foreground and defaults.
-
-Open this page from **Settings → Help / parameters**. Hover over any
-setting label for its explanation. The GUI shows only settings applicable to
-the selected algorithm. Per-point radii override the new-point `patch_radius`.
-Changing Settings does not alter existing labeled patches.
-Use **A+ / A−** in the guide to change its text size. Main-view mask color,
-opacity and visibility are preview choices; they do not change the foreground
-mask used by the tracker. The **Review tracks** tab edits saved positions
-independently of KLT parameters; see the point workflow for interpolation rules.
+The reacquisition window defaults to 0.5 source seconds for bounded tracks. Zero stops immediately. A definite occlusion ends the patch track when `stop_on_occlusion` is enabled. TAPNext++ retains native reappearances by default. See [gaps and endings](../../../docs/REVIEW.md#handle-gaps-and-endings).
 
 ## Algorithm parameters
 
-Defaults below are library defaults; a loaded config or CLI option may override
-them. Step limits apply between adjacent frames; total limits apply relative to
-the original patch. Geometry limits reject fitted results; they do not promise
-that an iterative optimizer or a finite candidate grid finds the true motion.
+A preset or command-line option can override these defaults. Step limits apply between adjacent frames. Total limits apply relative to the original patch. Geometry limits can reject a fit even when it has a high image score.
 
 | Parameter | Default | Meaning |
 |---|---|---|
@@ -144,7 +80,7 @@ that an iterative optimizer or a finite candidate grid finds the true motion.
 | `center_smoothing` | `true` | Fast-policy small-center smoothing. Accuracy retains the dense subpixel optimum; its motion prior only seeds fitting. |
 | `center_smoothing_px` | `2` | Source-pixel smoothing range; independent of preview size/FPS. |
 | `motion_model` | `adaptive` | Start simple and upgrade with evidence; fixed similarity, affine or homography are also selectable. |
-| `motion_gate` | `true` | Reject temporally inconsistent motion before committing pose or template updates. |
+| `motion_gate` | `true` | Use motion consistency to rank combined fits or reject inconsistent proposals in older policies. |
 | `motion_sigma` | `4` | Motion innovation limit in uncertainty standard deviations. |
 | `motion_noise_px` | `1` | Source-pixel uncertainty floor for motion acceptance. |
 | `motion_memory_seconds` | `0.1` | Recent accepted motion memory in source-video seconds. |
@@ -221,9 +157,7 @@ that an iterative optimizer or a finite candidate grid finds the true motion.
 
 ## Processing and preview
 
-The separate **Render settings** tab controls MP4 compression, FPS, width,
-render-only frame limit and point trails. Its frame limit is independent of
-tracking `max_frames`. See the point workflow for named batches/ready exports.
+**Settings → Overlay video settings** controls preview compression, FPS and appearance. Batch comparisons always use source resolution. A preview length limit is separate from tracking `max_frames`.
 
 | Parameter | Meaning |
 |---|---|
@@ -232,24 +166,12 @@ tracking `max_frames`. See the point workflow for named batches/ready exports.
 | `overlay_fps` | Overlay viewing FPS only; does not change tracking, frame IDs or alignment. Blank uses source FPS. |
 | `max_width` | Maximum overlay width in pixels. The source coordinates and stored tracks retain full resolution. |
 
-**Save settings** exports one session JSON; **Load settings** reapplies it.
-Source paths inside the repository are relative to the repository root; launch
-CLI commands there. Human references/masks use the shared `data/reference/rgb/`
-contract, not embedded
-in the config. A GUI import keeps the current video queue and draft; relaunch
-with `--config` to use the saved source folder. Batch tracking uses saved
-references, reuses matching complete predictions and stops cleanly on failure.
-Render-only uses existing predictions for the selected tracker/motion model,
-without loading any tracker or requiring current inference settings to match.
+## Save a session
+
+Choose **Save settings** for a full JSON session. References and masks stay under `data/reference/rgb/`. Run this from your workspace to reopen the saved source folder, queue and tracking choices.
 
 ```bash
-python -m scripts.rgb_tracking annotate --config configs/point_tracking/session.json
-python -m scripts.rgb_tracking process --config configs/point_tracking/session.json --overlay
-python -m scripts.rgb_tracking process --config configs/point_tracking/session.json --render-only
+video-annotate annotate --config session.json
 ```
 
-Explicit CLI flags override config values. For example, add `--max-frames 100`
-for a short run or `--overlay-fps 120` for playback. `--force` rebuilds matching
-tracks, or rerenders in render-only mode. Results are replaced only after a
-complete successful export; previous successful results are preserved in history.
-See the [point workflow](../../../docs/USAGE.md) for labeling, masks and output paths.
+For a reusable KLT preset, see [combined options](../../../docs/examples/klt_combined.json). For command-line folder processing, see [CLI recipes](../../../docs/COMMANDS.md).

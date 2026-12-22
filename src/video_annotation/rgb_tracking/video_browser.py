@@ -37,6 +37,15 @@ class VideoSelection:
         return dict(queued=[str(video) for video in self.queued], scope=self.scope,
                     selected=str(self.selected) if self.selected is not None else None)
 
+    @classmethod
+    def from_session(cls, videos, selection, workspace):
+        """Resolve portable session paths before checking membership in this library."""
+        library = cls(videos)
+        library.restore({**selection,
+                         "queued": [str(workspace / item) for item in selection["queued"]],
+                         "selected": str(workspace / selection["selected"]) if selection.get("selected") else None})
+        return library
+
     def restore(self, value):
         if not isinstance(value, dict) or set(value) - {"queued", "scope", "selected"}:
             raise ValueError("Invalid saved video selection")
@@ -214,7 +223,8 @@ class VideoToolbar:
             if video == active["video"]:
                 return
             active["video"], active["token"] = video, active["token"]+1
-            details.set(str(video) if video else "")
+            from .tapnextpp import ROOT
+            details.set(str(video.relative_to(ROOT) if video.is_relative_to(ROOT) else video) if video else "")
             preview.configure(image="", text="Loading first frame…" if video else "Select a video")
             preview.image = None
             if video is None:

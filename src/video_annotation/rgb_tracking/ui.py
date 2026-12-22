@@ -113,6 +113,13 @@ class CollapsibleFrame(ttk.Frame if ttk is not None else object):
         self.set_expanded(not self.expanded)
 
 
+def canvas_label(canvas, x, y, *, text, fill, anchor, font="TkDefaultFont"):
+    """A one-pixel outline keeps labels readable over light and dark footage."""
+    for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+        canvas.create_text(x+dx, y+dy, text=text, fill="#112233", anchor=anchor, font=font)
+    canvas.create_text(x, y, text=text, fill=fill, anchor=anchor, font=font)
+
+
 def font_family(root):
     from tkinter import font
     if not hasattr(root, '_point_font_family'):
@@ -229,6 +236,7 @@ def show_guide(parent, path):
     ttk.Button(bar, text='A+', command=lambda: change(1), width=4).pack(side='right', padx=3)
     ttk.Label(bar, text='Text size').pack(side='right', padx=8)
     code = False
+    headers = None
     for line in path.read_text().splitlines():
         if line.startswith('```'):
             code = not code
@@ -241,12 +249,17 @@ def show_guide(parent, path):
             text.insert('end', _plain(line.lstrip('#').strip())+'\n', 'heading')
         elif line.startswith('|'):
             columns = [_plain(part.strip()) for part in line.strip('|').split('|')]
-            if not columns or columns[0] in ('Parameter', 'Artifact', 'Feature', 'Shortcut') or set(''.join(columns)) <= {'-', ':', ' '}:
+            if headers is None:
+                headers = columns
                 continue
-            label = columns[0]+(f' · default {columns[1]}' if len(columns) == 3 else '')
-            text.insert('end', label+'\n', 'parameter')
-            text.insert('end', columns[-1]+'\n')
+            if set(''.join(columns)) <= {'-', ':', ' '}:
+                continue
+            text.insert('end', columns[0]+'\n', 'parameter')
+            for heading, value in zip(headers[1:], columns[1:]):
+                prefix = '' if heading in ('Meaning', 'Action') or len(columns) == 2 else heading+' · '
+                text.insert('end', prefix+value+'\n')
         else:
+            headers = None
             text.insert('end', _plain(line)+'\n')
     change(0)
     text.configure(state='disabled')

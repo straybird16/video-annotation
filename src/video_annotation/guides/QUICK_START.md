@@ -1,5 +1,5 @@
 # From a video to a corrected track
-Use Video library to choose a video. To process several, select files with Ctrl or Shift and add them to the queue. Original videos stay unchanged.
+Open Video library and choose Open selected for one video. To process several, select files with Ctrl or Shift and add them to the queue. Original videos stay unchanged.
 
 ## 1. Place references
 Select a type and use the timeline or enter a frame number. Each reference starts at the frame you choose. Switch types or frames freely, then Save references for the whole video.
@@ -17,7 +17,7 @@ Outputs go under data/pseudo-ground-truths. A prompt lists existing predictions 
 
 ## 3. Review
 Choose Point tracks or Object tracks, then choose the saved model and type. All in type shows neighboring tracks. Single track lets you advance a chosen number of frames after a correction.
-Select a track ID. Place an anchor on the correct point or drag a replacement box. Check the interpolation and the end behavior, then save corrections to a separate version. Original opens the model output. Reload opens available corrections for the selected model.
+Select a track ID and choose Track start. Click to place a point anchor. Drag a box to move it or enable Draw / resize to replace it. Check the interpolation and the end behavior, then save corrections to a separate version. Original opens the model output. Reload opens available corrections for the selected model.
 
 ## Keyboard and mouse
 
@@ -26,10 +26,12 @@ Select a track ID. Place an anchor on the correct point or drag a replacement bo
 | Left / Right | On the reference image, move ten frames. In review, move by the displayed step. |
 | , / . | Move one frame backward or forward. Click the image area or leave text fields before using shortcuts. |
 | Mouse wheel | Zoom the view. Shift-drag pans and Fit resets the view. |
+| Ctrl+Z / Ctrl+S | Undo an edit or save corrections in point and box review. |
+| Up / Down | Select a manual anchor in the list. Delete removes selected anchors. |
 | F1 | Open this guide. Esc closes it. |
 
 ## 4. Render
-Select the videos and original or corrected versions, then choose Render selected. Rendering saved data does not load a tracker. By default comparisons go to outputs/videos/point_tracks/comparisons.
+Select the videos and original or corrected versions, then choose Render selected. Use Open comparisons to play the results together. Rendering saved data does not load a tracker. By default comparisons go to outputs/videos/point_tracks/comparisons.
 
 ## Change workspace
 Launch video-annotate --choose-workspace and pick the folder containing data/videos. You can also pass --workspace DIR. The installation can live elsewhere.

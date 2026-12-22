@@ -57,9 +57,8 @@ class TrackingView:
         control(ttk.Button(bar, text="Settings…", command=lambda: owner.notebook.select(owner.render_frame)))
         ttk.Label(features, textvariable=self.model_hint, style="Muted.TLabel",
                   wraplength=800).pack(anchor="w", pady=5)
-        from .tapnextpp import ROOT
         ttk.Label(panel, text="Model-generated GT", style="Section.TLabel").pack(anchor="w")
-        ttk.Label(panel, text=str(ROOT / "data/pseudo-ground-truths/point_tracks"),
+        ttk.Label(panel, text="Workspace  /  data  /  pseudo-ground-truths  /  point_tracks",
                   style="Muted.TLabel", wraplength=840).pack(anchor="w", pady=3)
         bar = row(panel)
         for label, mode in (("Start tracking", "track"), ("Track + render", "both")):
@@ -70,6 +69,20 @@ class TrackingView:
         owner._button(bar, "Render saved tracks…", lambda: owner.notebook.select(owner.comparison_frame))
         ttk.Label(panel, textvariable=owner.status, wraplength=850, padding=(0, 8)).pack(anchor="w")
         owner.video_toolbar.changed = self.update_library
+        self.refresh()
+
+    def snapshot(self):
+        return dict(scope=self.scope.get(), objects=self.objects.get(), unassigned=self.unassigned.get(),
+                    legacy_only=not any(v.get() for v in self.owner.category_select_vars.values()))
+
+    def restore(self, view):
+        if view:
+            self.scope.set(view['scope'])
+            self.objects.set(view['objects'])
+            self.unassigned.set(view['unassigned'])
+            if view['legacy_only']:
+                for choice in self.owner.category_select_vars.values():
+                    choice.set(False)
         self.refresh()
 
     def choose(self):

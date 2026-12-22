@@ -1,391 +1,188 @@
-# Pose refinement from point tracks
+# Refine point and patch poses
 
-In the GUI, open **Refine pose**, click **Use current tracks** or browse an
-original/corrected `points.csv`, and **Run refinement**. Save pending corrections
-first. Leave point IDs/radius/frame limit blank to use all saved points and
-supports. Select the **Method**; the default is **Shared patch tracker**
-(`patch_hybrid`), using the same KLT/correlation engine as point tracking. Refinement and rendering run in a cancellable background job.
+Pose refinement estimates how a patch moves, turns and changes size in the
+image. Start with a [saved point track](FORMATS.md). If it already has the
+poses you need, **Render existing pose (no fitting)** makes a preview directly.
 
-Unified `points.csv` files can carry centers and pose together. Leave **Keep
-existing poses; fit missing poses only** enabled to fill missing estimates;
-disable it to refine existing estimates again. **Render existing pose (no
-fitting)** reads the selected CSV directly and never starts an estimator. Its
-optional **Interpolate short gaps** checkbox uses the gap settings without
-changing the source CSV. **Review tracks → Patch pose** toggles these outlines
-while keeping center markers and correction tools visible.
+## Run a first refinement
 
-Refinement writes one canonical **`points.csv` + `points.json`** in its result
-folder, including all source IDs/centers, visibility, pose/component flags,
-rotation/scale and `warp_h00`…`warp_h22`. Required reference masks are copied beside
-the CSV. Review/rendering needs no per-point pose folders; those remain optional
-compatibility diagnostics. Source files are unchanged. Fully posed input skips
-estimation. Filling a partial sequence may fit neighboring frames for context,
-but preserves existing accepted poses. Full recomputation clears old pose when
-the replacement fit is rejected. A frame limit bounds estimation; the canonical
-file preserves source centers outside that interval.
+1. Save pending track corrections. Open **Review → Refine pose** and select
+   **Use current tracks**. Check the path, or use **Browse…** to choose an
+   original or corrected `points.csv` or `tracks.json`.
+2. Leave **Shared patch tracker** selected. Blank point IDs, patch radius and
+   maximum frames use all IDs, their saved patches and the full track interval.
+3. Leave **Keep existing poses** checked to fit missing poses. Enable **Render
+   overlay after refinement** and select **Run refinement**.
+4. Open the overlay folder and check a turn, an occlusion and the end of the
+   track. Use **Open refined-track folder** to find the saved result.
 
-Pose overlays draw the full-H warped reference circle and clockwise indicator
-when available, with a local circle fallback for interpolated scalar pose.
-The arrow requires `rotation_valid=1`. The zero-angle direction
-is upward, matching the existing pose overlays. Unreliable rotations retain their candidate angle in the CSV, but have no
-arrow. Lost source points are hidden; missing/rejected pose retains its visible
-point marker. Open-folder buttons locate the
-refined data and portable H.264 MP4. Render settings control FPS, width, CRF,
-encoding preset and preview frame limit; FPS changes only preview speed.
-**Render settings → Pose circles, rotation and labels** controls line width,
-opacity, dark outline, label visibility and font scale. Defaults are1px,
-70% opacity and no dark outline; text has no background panel. Geometry and
-labels draw after resizing, so width/font settings use output pixels. Changing
-appearance rerenders saved poses without repeating estimation.
-
-Every tab has scrollbars; Shift+wheel scrolls horizontally over controls.
-Video wheel zoom and list/text scrolling remain local. Parameter groups can
-be expanded/collapsed without losing their values.
-
-**Save settings… / Load settings…** in this tab exports/restores refinement
-parameters together with the currently displayed overlay settings. No video
-paths or annotations are saved in the preset, and loading resets Force recompute
-to off. **Render settings** also has separate Save/Load overlay-settings buttons.
-Both validate the complete JSON before applying it. Save captures pending fields;
-use Apply render settings to commit overlay edits for subsequent jobs.
-
-CLI equivalent from the workspace root:
+From the workspace root, replace the example path with your prediction or
+correction folder. The first command fits missing poses and renders a preview.
+The second renders the saved result again at 60 FPS without fitting.
 
 ```bash
-video-annotate refine \
-  --tracks data/pseudo-ground-truths/point_tracks/SEQUENCE/klt-template/adaptive/corrected/points.csv \
-  --pose-method patch_hybrid --overlay
+run=data/pseudo-ground-truths/point_tracks/demo/clip.mp4/klt-template/adaptive
+video-annotate refine --tracks "$run/points.csv" --overlay
+video-annotate refine --tracks "$run/refined-patch_hybrid/points.csv" \
+  --render-only --overlay-fps 60
 ```
 
-Render saved unified pose without fitting:
+| Goal | Control |
+| --- | --- |
+| Check one point on a short interval | Add `--point-ids 0 --max-frames 60 --output-dir "$run/pose-test"`. The interval starts at the earliest query frame in the file. |
+| Refit accepted poses | Clear **Keep existing poses** or use `--no-fill-missing`. Choose a new output directory to keep an earlier result. |
+| Limit only the preview length | Use `--render-max-frames 60`. Preview FPS changes playback speed independently of source timing. |
+| Fill short gaps only in a preview | Choose **Interpolate short gaps when rendering existing pose** or use `--render-only --interpolate-existing`. The source track stays unchanged. |
+| Process several videos | Select **Queue → Queued videos** or **All videos**, then use **Refine batch scope** or **Render batch scope**. Batch rendering prefers saved refinements for the selected method when available. |
 
-```bash
-video-annotate refine --tracks data/path/to/points.csv --render-only --overlay-fps 120
-```
+**Before recomputing**, check the destination. Matching results can be reused.
+During fitting, **Force recompute** (`--force`) replaces the managed result
+folder and also refits accepted input poses. A rejected replacement leaves the
+pose unavailable in that result. The original track stays intact. To compare two
+methods, clear **Keep existing poses** so both methods actually run.
 
-Add `--interpolate-existing` to fill short gaps for this preview, or
-`--no-fill-missing` to re-estimate saved poses during normal refinement.
+## Read the preview and saved fields
 
-Add `--point-ids 0 3`, `--max-frames 60` for a short check, or
-`--output-dir data/pseudo-ground-truths/point_tracks/SEQUENCE/my_pose_run` for
-another run. Matching results are reused; changed settings require **Force
-recompute** / `--force` or a different output directory. Force replaces only the
-managed derived pose folder, never the original point predictions/references.
+A dot marks a visible center. An outline shows the reference circle transformed
+by the saved warp, or a scaled circle when only local pose is available. A
+clockwise arrow points up at zero rotation. A visible point may have no outline,
+and a patch with usable scale may have no reliable arrow. Symmetric textures can
+make orientation ambiguous even when the center is easy to follow.
 
-## Methods and support
+| Field | How to use it |
+| --- | --- |
+| `visible`, `x`, `y` | Check visibility before using the center. A successful fit can adjust the center in the new track. |
+| `pose_valid`, `scale_valid`, `rotation_valid` | Check each component you use. A stored candidate angle alone does not establish a reliable rotation. |
+| `rotation_degrees`, `rotation_unwrapped_degrees` | Clockwise image rotation relative to the initialized reference. The unwrapped angle follows turns across the ±180° boundary. |
+| `scale` | Image scale relative to the reference. A value of 1.2 gives a local radius of 1.2 times the reference radius. |
+| `homography_valid`, `warp_h00` through `warp_h22` | A valid 3 × 3 matrix maps source pixels from the recorded pose reference to the current frame. Use `pose_reference_frame` and `pose_reference_x`, `pose_reference_y` for its origin. |
+| `fit_valid`, `rotation_fit_valid` | Validity of the original fit before gap filling. |
+| `center_scale_interpolated`, `rotation_interpolated`, `pose_source` | Identify inferred values separately for each component. |
 
-| `--pose-method` | Behavior |
-|---|---|
-| `patch_hybrid` | **Default:** batched KLT/RANSAC or masked direct proposals, foreground correlation and temporal acceptance; expensive recovery is optional. |
-| `similarity` | Original fast correlation, immutable original plus one updated recent canonical template. No original-biased fusion. |
-| `similarity_ic_homography` | recent IC-LK homography, periodic original checks and broader correlation recovery. A photometrically validated seed can survive a rejected or unhelpful correction. |
-| `similarity_homography` | Same guarded policy with OpenCV ECC homography. |
-| `ecc_affine` | Original/recent ECC affine; requires a valid solver candidate. |
-| `ecc_homography` | Original/recent ECC homography; requires a valid solver candidate. |
-| `inverse_compositional` | Original/recent IC-LK homography; requires a valid solver candidate. |
-| `klt_ransac` | Pyramidal KLT/RANSAC with original/recent appearance validation; template recovery can reseed lost features. |
-| `anchored` | Previous expensive original-reference-biased fusion, retained as an explicit option. |
+For affine and projective fits, the local Jacobian `J` at the query gives the
+polar rotation and area-equivalent scale `sqrt(det(J))`. These values describe
+the neighborhood of that point. The diagnostic `bbox_scale` measures the
+extent of an axis-aligned box and can change as the patch turns.
 
-The shared engine keeps immutable original and accepted-recent appearances.
-Points initialized together share one grayscale/LK stream; hidden points skip
-updates. Supplied centers guide a gradually changing correction, rather than
-forcing each frame back to an inaccurate track. Native tracker H is an optional
-validated proposal; corrected tracks never reuse stale pose. Saved circles/masks
-supply native-pixel support, and source FPS/reacquisition policy are preserved.
+### Output files
 
-**Motion consistency** exposes the gate, uncertainty multiplier (4), pixel noise
-floor (1 source pixel) and memory (0.1 source seconds). Accepted motion alone learns
-velocity/noise; a rejected rotation/scale/shape jump cannot refresh appearance.
-A strong center can survive ambiguous pose with blank rotation/scale/H. These are
-plausibility checks, not calibrated probabilities or proof of material rotation.
-Perfect symmetry after a gap can remain unobservable.
+Results go beside the input in `refined-<method>/` by default. Original and
+corrected inputs therefore have separate destinations.
 
-**Allow expensive pose recovery** / `--recovery-enabled` is off by default for
-the shared patch tracker. When enabled, recovery begins near the accepted temporal prediction, expands with uncertainty
-and image disagreement, and coarse-scores joint shape/center banks. **Search shape
-budget** is per reference/independent seed: 9 similarity shapes, then up to 81
-affine shapes by default; 729 enables the full optional projective bank. Coarse
-scoring uses batched remapping for small grids and native correlation maps for
-larger ones. Only bounded top-K distinct candidates receive direct fine fits.
-`--center-search --search-radius 64 --center-trust 0.5` permits wider recovery;
-enabled shared-engine recovery stays within 12 source pixels by default. Radius
-is a hard cap. **Use recent validated template** / `--no-recent-template` toggles
-recent appearance; high-quality accepted raw RGB alone refreshes it.
+| File | Purpose |
+| --- | --- |
+| `points.csv` and `points.json` | Combined centers, visibility, pose fields and source information. The file retains all input IDs, including those outside a test selection. |
+| `tracks.json` | Public combined result for JSON input. Use this file to reopen a refined collection. |
+| `reference_masks/` | Copies of required patch masks. |
+| `refinement.json` | Method, settings, selected IDs, file checksums and timing. |
+| `point_<ID>/pose.raw.csv`, `pose.csv`, `pose.json` | Diagnostics when fitting runs. Compare the raw estimates with the final gap pass and inspect reasons, scores and reference changes. |
 
-Resampling-grid/log-polar/fusion controls belong to the older methods below;
-the shared engine uses annotated native-pixel support and KLT/search controls.
-All methods retain separate outputs. Similarity/ECC/IC alternatives remain
-available and also use temporal acceptance when launched through this workflow.
+A fully posed input can skip estimation. A partial fit may process neighboring
+frames for context while keeping accepted poses in the combined file. Use that
+file for review. Per-point diagnostics use nominal source time (`frame / fps`)
+and `h00` through `h22` for the warp. [Public JSON timestamps](FORMATS.md#unified-json-tracks)
+use source presentation time when available.
 
-### Other selectable methods
+MP4s live under `outputs/videos/point_pose/`. Adjust **Overlay settings** to
+change labels, width, opacity or outline. Defaults are a one-pixel stroke,
+70% opacity and no dark outline. **Save settings…** in Refine pose includes
+both fitting and overlay options. Loading a preset clears **Force recompute**.
+The timing panel separates fitting, decoding, gap filling and rendering. A
+cached run can show earlier fitting costs alongside the current render time.
 
-All six geometric choices now keep an immutable original and one validated
-recent appearance. Recent fitting uses the last accepted homography translated
-to the supplied point. The original is checked every10 source frames and on the first
-recent failure. Repeated failures retry at that interval; a cheap original-NCC
-probe can trigger an earlier full fit when appearance returns; it wins when its NCC is within0.03 of recent on common
-visible pixels. A broader correlation search is rate-limited to once per10
-frames and uses original-sized support at the known point, independent of a
-possibly drifted scale/shear. This is bounded recovery, not a global detector.
-True zoom outside the configured scale-search range can still be unrecoverable.
+## Choose a method
 
-Recent patches are sampled once from raw RGB at the accepted cumulative warp,
-in the original canonical grid. New residuals compose with that warp; pose does
-not reset when the template changes. The optional mask remains canonical
-foreground transported by each candidate, rather than a prior-dependent crop
-that could incorrectly reject a recovery. Comparing references uses common
-visible foreground. The broader correlation helper mirrors the same bank and
-cannot update appearance from a rejected proposal.
+The fixed patch is the saved circle intersected with its optional foreground
+mask. The fitter looks for prediction-time support first, then the human
+reference, with a 32-pixel radius fallback. `--patch-radius` overrides the
+radius in source pixels. `--patch-size 128` controls the numerical grid for
+resampled methods. Transporting a reference mask follows the estimated warp
+without producing a fresh segmentation each frame.
 
-Pose acceptance defaults to foreground NCC≥0.70 with≥60% original support
-visible. Refreshing recent remains stricter: NCC≥0.75 and passing the existing
-rotation/inlier reliability gates. Rejected or hidden frames freeze it. These
-are configurable starting thresholds, not calibrated probabilities; the
-correlation seed score is separate and stays0.75 by default.
+| `--pose-method` | What it fits |
+| --- | --- |
+| `patch_hybrid` | Default. Shares the KLT point tracker's adaptive motion, foreground correlation and temporal checks. A center can survive an uncertain pose. |
+| `similarity` | Fast correlation fit for translation, rotation and uniform scale. |
+| `similarity_homography` | Tries a projective correction with OpenCV ECC and can retain a validated seed. |
+| `similarity_ic_homography` | Uses inverse-compositional Lucas–Kanade (IC-LK) for the guarded projective correction. |
+| `ecc_affine` | Requires an accepted ECC affine fit. |
+| `ecc_homography` | Requires an accepted ECC projective fit. |
+| `inverse_compositional` | Requires an accepted IC-LK projective fit. |
+| `klt_ransac` | Fits a homography from sparse optical flow with RANSAC. Feature centers lie on the foreground, but the flow windows can extend past it. |
+| `anchored` | Legacy fusion of original and recent correlation fits, with independent recovery from the initial patch. |
 
-KLT retains original feature coordinates and previous-frame flow as its normal
-path. If that fails, validated original/recent IC fitting can recover pose;
-only a rotation-reliable recovery reseeds features, inverse-mapped into the
-original coordinates. Flow never bridges a known hidden source frame.
+### Tune a difficult track
 
-Plain `similarity` and explicit expensive `anchored` retain their algorithms.
-Turn off **Use recent validated template** or pass `--no-recent-template` to
-freeze appearance updates at the original template, including correlation seeds.
-Native KLT still needs previous-frame optical flow and retains original feature
-coordinates; the opt-out disables its dense recent recovery bank. This strict
-original-appearance control differs from the earlier geometric-only opt-out.
-Changed policies/search settings have separate cache signatures: use a new
-output directory or **Force recompute** for existing results.
+Try changes on a short interval in a separate output folder. Check both the
+recovered frames and any new drift. `video-annotate refine --help` lists all
+options.
 
-Patch support is the saved source-pixel circle **intersected with its optional
-foreground mask**. Prediction-time supports are preferred, then the saved human
-reference; absent support is explicitly recorded as a radius-32 fallback.
-Leave **radius override** blank to preserve annotations. **Resampling grid size**
-(default 128) controls numerical sampling of that same region; it does not
-replace the annotated radius or enlarge it to a 128-pixel source patch.
-Off-center masks retain the selected query center. Current masks are transported
-reference support, not new per-frame segmentation; background/padded pixels are
-excluded from candidate scoring. Accepted geometric corrections transport masks
-with the full warp; similarity fallbacks use the existing transport.
+- **Sudden pose changes.** The motion check is on by default. It uses accepted
+  motion with `--motion-sigma 4`, a noise floor of `--motion-noise-px 1` and
+  `--motion-memory-seconds 0.1`. Hidden samples skip appearance updates.
+- **Drifting appearance.** Geometric fits compare the original with a recent
+  accepted template. Defaults require foreground normalized cross-correlation
+  (NCC) of 0.70 and overlap of 0.60. Updating the template requires NCC of 0.75
+  plus reliability checks. The original is checked every 10 frames and on
+  recent failure, with a 0.03 preference when scores are close. Try
+  `--no-recent-template` to freeze appearance. Sparse KLT still uses successive
+  frames for optical flow.
+- **A nearby missed center.** For `patch_hybrid`, `--recovery-enabled` allows
+  a more expensive search with a default 12-pixel radius. Add `--center-search
+  --search-radius 64` to widen it. The default `--search-shapes 81` limits
+  candidate shapes per reference and seed. A budget of 729 allows the full
+  projective search. Wider searches can pick up similar nearby textures.
+- **Other methods with noisy centers.** `--center-search` enables translation
+  proposals around the motion prediction. Defaults use `--search-trigger 0.75`,
+  `--search-radius 64`, `--search-top-k 3`, `--search-interval 5` source frames
+  and `--center-trust 0.5`. On consecutive frames, NCC of 0.60 gives a 32-pixel
+  search radius. NCC of 0.50 or lower gives the full 64 pixels. The local
+  solver still checks each chosen proposal.
 
-KLT masks constrain feature centers and replenishment to the transported
-foreground. Native LK windows can still straddle its boundary; this is sparse
-feature masking, not per-pixel masked dense alignment. Use dense methods when
-that distinction matters for a thin foreground.
+### Solver defaults
 
-Dense candidates are compared on the same valid reference foreground pixels.
-Residual bounds reject folding, poles and excessive displacement. IC-LK caches
-its template Jacobian/Hessian once; ECC does not construct an unused IC solver.
-This is the supplied package's compact IC implementation, not an official
-library implementation or the paper's modified IC-LK. ECC and KLT call OpenCV.
-[OpenCV tracking APIs](https://docs.opencv.org/4.x/dc/d6b/group__video__track.html),
-[inverse-compositional reference](https://publications.ri.cmu.edu/lucas-kanade-20-years-on-a-unifying-framework-part-1).
+| Controls | Defaults and interpretation |
+| --- | --- |
+| Correlation | `--min-score 0.75`, `--reference-interval 10`, eight full and fast iterations, up to 2,500 fast samples. `--full-search` disables the fast path. |
+| Scale and center | `--scale-limit 1.6` bounds the ratio to the current hint. `--center-limit 0.3` bounds local corrections as a fraction of patch radius. |
+| Geometric templates | `--geometric-min-score 0.70`, `--template-min-overlap 0.60`, `--template-update-score 0.75`, `--original-check-interval 10`, `--original-score-slack 0.03`. |
+| ECC and IC-LK | `--ecc-iters 45`, `--ic-iters 20`, `--ic-stride 2`. Guarded corrections use `--min-gain 0.0025`. |
+| KLT | `--klt-max-points 200`, `--klt-min-distance 4`, `--klt-window 21`. Spacing and window size are in source pixels. |
 
-For projective/affine output, center maps the reference query through `H`,
-clockwise rotation is the polar angle of its **local Jacobian at that query**,
-and scale is `sqrt(det(J))`, an area-equivalent local scale. A homography has no
-single global rotation/scale. Unified overlays warp reference geometry with the
-full H when valid; scalar-only poses use a local circle/arrow summary. Keep the
-full exported warp for geometric evaluation. Fixed radii are support, never
-measured zoom. Source visibility, endings and reference-frame IDs stay intact.
+NCC, the correlation seed score and KLT's inlier ratio measure different
+properties. Check the original image before accepting a high-scoring fit.
 
-## Important settings
+### Legacy fusion
 
-| Setting | Meaning / default |
-|---|---|
-| Point IDs | Stable saved IDs; blank selects all. |
-| Patch radius override | Source pixels; blank uses each saved circle. |
-| Maximum source frames | Limits refinement from the saved query frame. |
-| Resampling grid size | Canonical fit resolution, 128; annotated source radius/mask stay unchanged. |
-| Minimum fit score | Correlation seed acceptance, 0.75. Candidate NCC is also exported; scores are not calibrated across methods. |
-| Fast correlation fitting | Enabled; turn off for full search every frame. |
-| Reference interval | Periodic full search, 10 frames in fast correlation mode. |
-| Full / fast fit iterations | 8 / 8; larger budgets cost more. |
-| Maximum scale ratio | 1.6 relative to the prior/search hint, not a total-zoom cap. |
-| Center limit | Image correction bound, 0.3 times current patch radius. |
-| Rotation / scale smoothness | 0.5 / 2 for correlation fitting. |
-| Original-anchor preference (`anchored` only) | 0.8 original weight for equal scores and agreeing poses. |
-| Score odds delta (`anchored` only) | 0.05 correlation-score advantage multiplies the favored fit’s odds by four. |
-| Angle / scale agreement (`anchored` only) | 10 degrees / 10% scale; normalize the disagreement boost. |
-| Recovery scale bounds (`anchored` only) | 0.25–4 times the original size; independent of accumulated scale. |
-| Fill gaps / neighbors | Up to 0.1 source seconds, default2 raw accepted neighbors per side. Set1 for simple bracketed interpolation; zero disables. |
-
-Geometric controls: `--ecc-iters 45`, `--ic-iters 20`, `--ic-stride 2` and
-`--min-gain .0025`. Higher stride trades sample density for speed. Only guarded
-variants apply the gain test. OpenCV optimizers can fail to converge.
-KLT controls are `--klt-max-points 200`, `--klt-min-distance 4` source pixels,
-and `--klt-window 21` (odd); they are also in GUI advanced settings. Smaller feature
-spacing can retain more correspondences on a small patch; larger windows cost
-more and can include background. These options never enlarge the saved support.
-
-Original/recent controls (GUI advanced settings and CLI):
-
-| Control | Default / meaning |
-|---|---|
-| `--no-recent-template` | Opt out of the new policy; otherwise enabled for geometric methods. |
-| `--geometric-min-score` |0.70, foreground NCC needed to accept a geometric/template pose. |
-| `--template-update-score` |0.75, stricter NCC needed to refresh recent, plus rotation/inlier gates. |
-| `--template-min-overlap` |0.60, visible fraction of original foreground required for a fit/update. |
-| `--original-score-slack` |0.03, prefer original when its NCC is this close to recent on shared visible pixels. |
-| `--original-check-interval` |10 source frames; periodic original checks and maximum frequency of broader search. Failures also trigger local original checks. |
-
-The previous correlation seed score and these NCC scores measure different
-things. Native KLT's inlier ratio remains a separate geometric diagnostic; it
-is not compared with template NCC. Stricter foreground/geometry checks may
-reduce availability despite retaining a recent template. Verify overlays;
-neither passing a threshold nor interpolating a gap proves pose accuracy.
-
-Center search is opt-in (`--center-search` or the GUI checkbox). It permits bounded image-based center
-corrections near the supplied point; it does not modify the input point tracks.
-It compares the supplied center and a corrected constant-velocity hint, then
-searches only when foreground agreement is weak. The radius is
-`R * clip(2*(T/max(NCC,0.05)-1),0,1)`: with defaults, NCC0.75 uses no grid
-search, NCC0.60 uses32px and NCC0.50 or lower uses64px. Search is throttled to
-once per5 source frames; a good temporal hint is checked without that delay.
-Masked coarse NCC maps nominate up to3 peaks, native-resolution maps and a
-subpixel parabola refine them, and the selected method fits once. The original
-mask/circle and current warp define support; final solver/overlap gates remain.
-
-`center_trust` affects candidate ranking, not post-fit center averaging:
-`rank = NCC - 0.1*trust*(distance/R)^2`. Higher values favor the supplied track;
-at default0.5, a maximum-radius proposal pays0.05 NCC, the default gap between
-acceptance and template refresh. A replacement must improve rank by0.015.
-Search never blends a fitted warp with a point afterward. The radius caps
-translation proposals; the final local solver retains its normal center bound.
-A correct initial reference is required: nearby repeated textures and a
-confident wrong fit can still defeat this local recovery.
-The **Search for a refined center** checkbox and these advanced controls are
-also available from the CLI:
-
-| Control | Default / meaning |
-|---|---|
-| `--center-search` / `--no-center-search` | Enable / disable the wider center proposals; off by default. |
-| `--search-radius` |64 source pixels, hard cap on the search region. |
-| `--search-trigger` |0.75 foreground NCC threshold for triggering search. |
-| `--search-top-k` |3 candidate peaks to consider. |
-| `--center-trust` |0.5, trust in the supplied point prediction, in [0,1]. |
-| `--search-interval` |5 source frames between search attempts. |
-
-The radius uses source pixels, independent of preview width and the canonical
-resampling grid. Larger search regions/candidate counts can cost more and admit
-similar-looking distractors. The comparison showed gains for some methods but regressions for others,
-so wider search remains opt-in. Search candidates still need the fit/visibility
-checks; a high match score alone does not establish the correct object.
-
-The CLI also exposes sample budget, center weights and OpenCV threads
-(`video-annotate refine --help`). Fast fitting uses up to 2,500 foreground samples.
-One OpenCV thread avoids small-ROI worker overhead; the GUI restores the prior
-thread count after the job.
-
-## Optional legacy fusion (`anchored`)
-
-Only this explicit method performs original-independent coarse recovery and
-score/disagreement fusion; its controls are hidden for other methods.
-For each component (angle or log scale), the original weight is a logistic
-function of score difference and squared normalized pose disagreement:
+`anchored` weighs angle and log scale separately. With two acceptable fits,
+the weight on the original depends on score difference and disagreement.
 
 ```text
-logit(weight) = logit(preference)
-             + ln(4) * ((original_score - recent_score) / score_delta + disagreement²)
+logit(weight) = logit(preference) + ln(4) ×
+                ((original_score - recent_score) / score_delta + min(disagreement², 100))
 ```
 
-Angle disagreement is the wrapped difference divided by 10 degrees. Scale
-disagreement is `abs(log(original_scale/recent_scale))/log(1.1)`. Original quality
-must pass the minimum score before it can gain weight; poor original evidence
-gets zero weight regardless of disagreement. Competing recovery peaks also gate
-ambiguous rotation/scale. Scale fusion uses log scale; rotation uses the nearest
-equivalent angular branch. The fused pose is scored again and falls back to a
-supported candidate if the mixture itself fails.
+The default preference is 0.8. A score advantage of 0.05 multiplies the
+favored fit's odds by four. Disagreement is the wrapped angle difference divided
+by 10° or the absolute log scale ratio divided by `log(1.1)`. An original fit
+below the minimum score gets zero weight. Independent scale recovery spans
+0.25 to 4 times the initial size. These weights are configurable heuristics.
 
-The coefficients express design targets, not fitted probabilities or an
-empirically optimal calibration: the accepted 80% preference is 4:1 odds;
-0.05 score and 10-degree/approximately-10% disagreement units reuse the prior
-estimator’s disagreement tolerances. Calculated examples:
+## Fill short pose gaps
 
-| Original / recent score | Disagreement in that component | Original weight |
-|---|---|---|
-| .90 / .90 | None | 80.0% |
-| .88 / .90 | None | 69.7% |
-| .85 / .90 | None | 50.0% |
-| .90 / .85 | None | 94.1% |
-| .90 / .90 | 10 degrees or 10% scale | 94.1% |
-| .85 / .90 | 10 degrees or 10% scale | 80.0% |
-| .80 / .90 | 1.2× versus 3× scale | Effectively 100% for scale |
-| .74 / .99 | Any, with minimum score .75 | 0% |
+The default final pass uses `--gap-seconds 0.1 --gap-neighbors 2`. At 240 FPS,
+that allows at most 24 missing pose frames. The point must remain visible, the
+source frames must be consecutive and two raw accepted samples on each side
+must support consistent local motion. Previously filled rows cannot serve as
+evidence. The pass never extends a track or invents a homography.
 
-Defaults favor a comparable original fit, let clearly better recent evidence
-win when poses agree, and give a supported original fit overwhelming authority
-against large accumulated drift. All these controls are configurable; scores
-are photometric agreement and do not establish physical correctness.
+Centers interpolate linearly, scales in log space and rotations along the
+unwrapped angle. Angle gaps can be filled separately. A half-turn ambiguity
+blocks angle interpolation. The trend checks allow the larger of two pixels
+or 15% of the scaled radius for center, 0.05 for log scale and up to 5° for
+rotation.
 
-## Final interpolation sweep
+Use `--gap-neighbors 1` for simple endpoint interpolation without the trend
+check. Set `--gap-neighbors 0` or `--gap-seconds 0` to disable filling.
 
-Before rendering, a final pass fills short internal failures only when source
-points remain visible and raw accepted neighbors exist on each side. The default
-requires two consecutive neighbors per side and matching local trends.
-`--gap-seconds .1 --gap-neighbors 1` instead permits simple endpoint interpolation
-without a trend test, which cannot be estimated from one sample per side.
-At240FPS this allows at most24 missing frames, each with a raw accepted neighbor
-on both sides within0.1 seconds. It interpolates XY linearly,
-scale logarithmically, and locally unwrapped rotation. It never extends a track,
-bridges occlusion, fills half-period angle ambiguity, or treats earlier filled
-rows as new evidence. Rotation-only failures can be filled separately.
-
-Coherence tolerances reuse half the existing local bounds: .05 log scale,
-5 degrees, and 15% of the scaled patch radius (at least 2 pixels). They are
-conservative multi-neighbor gap-policy defaults, not accuracy guarantees. The
-one-neighbor policy retains finite/positive scale, consecutive source-frame,
-visibility and half-period rotation checks, but cannot check motion consistency.
-`--gap-seconds 0` or `--gap-neighbors 0` disables filling. Longer or inconsistent
-gaps remain unavailable; interpolation cannot repair continuously accepted drift.
-
-## Files and measured costs
-
-Under the input CSV's folder:
-
-```text
-refined-<method>/
-  refinement.json
-  point_0/pose.raw.csv
-  point_0/pose.csv
-  point_0/pose.json
-  point_3/pose.raw.csv
-  point_3/pose.csv
-  point_3/pose.json
-```
-
-Each method has a separate default data folder and overlay name, so switching
-methods preserves earlier results and matching runs can be reused.
-`h00..h22` map reference-frame source pixels to current source pixels.
-`homography_valid` marks native measured warps; gap filling never invents a
-homography. `pose_model`, `candidate_used`, `fallback`, candidate NCC/gain/reason,
-solver cost and sparse match/inlier counts expose the chosen path. In the new
-policy, `score_kind=foreground_ncc` and `reference_ncc` describe original/recent
-photometric agreement; native KLT inlier ratio/error/coverage are separate
-`geometric_*` columns. Legacy opt-out retains its prior score semantics.
-`reference_kind`, reference age/overlap, original/recent NCC, original-check,
-template-refresh, recovery and reseed flags audit each decision. Scores are
-not probabilities. Existing rotation-validity gates remain separate from pose
-availability. The new policy requires explicit NCC/overlap gates; the strict
-original-appearance control is available with the opt-out. Neither is verified GT.
-
-Rows retain absolute source frames/IDs and nominal source-video timestamps.
-`pose.raw.csv` preserves every measured fit/rejection; `pose.csv` contains the
-final sweep. `fit_valid` / `rotation_fit_valid` preserve measurement validity;
-`valid` / `rotation_valid` describe usability after filling.
-`center_scale_interpolated`, `rotation_interpolated` and `pose_source` explicitly
-identify inferred components. Filled fit/quality fields are blank, and raw
-rejection reasons remain in the raw CSV. Each point ends at its final accepted
-visible input frame. CSVs include refined center, clockwise angle, similarity
-scale, patch circle, bbox extent and the existing fit/rotation quality fields.
-They preserve rejected angle candidates for inspection. Candidate angles/scales,
-scores, original weights, disagreement and recovery state are exported for audit. Dataset files reference
-only `data/` dependencies; videos live under `outputs/videos/point_pose/`.
-
-The timing panel separates setup, source decode, support adaptation, refinement,
-interpolation, rendering and wall time, and shows mean milliseconds per point-frame. Cached
-runs show recorded refinement costs and the current rendering/wall costs; no
-inference is repeated just to redraw an overlay. A fresh overlay with gap filling
-uses a second sequential decode after finalization, avoiding full-video RAM
-caching. Each decode is shared across all selected IDs. These are software timings,
-not physical display/camera measurements.
+[Annotation workflow](USAGE.md) · [File formats](FORMATS.md) · [Project overview](../README.md)

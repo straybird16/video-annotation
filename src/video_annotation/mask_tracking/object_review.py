@@ -101,8 +101,10 @@ class BoxTrackReview(TrackReview):
                 self.canvas.create_rectangle(*self.transform.to_canvas(x,y),*self.transform.to_canvas(x+w,y+h),outline='#55d6ef',width=1,dash=(4,2))
             x,y,w,h=boxes[self.frame_index,c]
             if not np.isfinite([x,y,w,h]).all():continue
-            self.canvas.create_rectangle(*self.transform.to_canvas(x,y),*self.transform.to_canvas(x+w,y+h),
-                outline='#ffbc4a',width=2 if i==identity else 1)
+            bounds = (*self.transform.to_canvas(x, y), *self.transform.to_canvas(x+w, y+h))
+            width = 2 if i == identity else 1
+            self.canvas.create_rectangle(*bounds, outline='#112233', width=width+2)
+            self.canvas.create_rectangle(*bounds, outline='#ffbc4a', width=width)
         box=boxes[self.frame_index,column]
         for var,value in zip(getattr(self,'box_vars',()),box):var.set(f'{value:.2f}' if np.isfinite(value) else '')
         if getattr(self,'box_start',None) is not None:self.draw_box_preview()

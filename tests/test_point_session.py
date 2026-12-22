@@ -19,12 +19,28 @@ from video_annotation.rgb_tracking.workflow import Cancelled, Processor
 
 
 class PointSessionSmokeTests(unittest.TestCase):
+    def test_empty_library_offers_to_switch_workspace(self):
+        from video_annotation.__main__ import _choose_workspace
+
+        with tempfile.TemporaryDirectory() as tmp, patch("tkinter.Tk") as tk, \
+                patch("tkinter.messagebox.askokcancel", side_effect=[True, False]), \
+                patch("tkinter.filedialog.askdirectory", return_value=tmp) as select:
+            videos = Path(tmp) / "data/videos/demo"
+            videos.mkdir(parents=True)
+            (videos / "clip.MP4").touch()
+            empty = Path(tmp) / "empty"
+            self.assertEqual(_choose_workspace(empty, ask=False, check_videos=True), Path(tmp))
+            self.assertIsNone(_choose_workspace(empty, ask=False, check_videos=True))
+            select.assert_called_once()
+            self.assertEqual(tk.return_value.destroy.call_count, 2)
+
     def test_session_roundtrip_cli_override_and_complete_help(self):
         with tempfile.TemporaryDirectory(dir=ROOT/'outputs') as directory:
             processor = Processor(backend='klt-template', backend_options={
                 'motion_model': 'adaptive', 'max_keyframes': 7, 'threads': 2}, max_frames=99, reacquire_seconds=.25)
             value = settings_snapshot(processor, source_dir=ROOT/'data/videos/rgb',
                                       frame=4, recursive=False, overlay_fps=120, max_width=960,
+                                      track_view=dict(scope="Queue", objects="sam21", unassigned=True, legacy_only=False),
                                       render_options={'preset':'fast', 'category_videos':False,
                                                       'physical_point_radius':3, 'object_alpha':.5})
             path = save_settings(Path(directory)/'session.json', value)
@@ -34,6 +50,9 @@ class PointSessionSmokeTests(unittest.TestCase):
             self.assertEqual(restored.max_frames, 99)
             self.assertEqual(restored.reacquire_seconds, .25)
             self.assertEqual(loaded['frame'], 4)
+            self.assertEqual(loaded['track_view'], value['track_view'])
+            with self.assertRaises(ValueError):
+                apply_settings(restored, {**loaded, "track_view": {"scope": "invalid"}})
             self.assertEqual(loaded['render_options'], value['render_options'])
             argv = ['process', '--config', str(path), '--max-frames', '12', '--overlay-fps', '60',
                     '--category-videos', '--object-line-width', '2']

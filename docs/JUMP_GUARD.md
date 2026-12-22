@@ -1,70 +1,98 @@
-# Sudden-jump guard
+# Stop a track after a sudden jump
 
-The installed upstream OSTrack had no jump-stop option. A small local source
-patch now checks center acceleration **before accepting a native state update**.
-At the first violation that object stops; the offending box is not exported and
-later inference for it is skipped. Other objects continue. The first two center
-samples establish motion; checking starts with the third.
+Use **Jump guard…** in Review to try a cutoff on saved tracks. It writes a new
+file you can inspect without loading a model. For new [OSTrack box runs](OSTRACK.md),
+you can also stop inference as soon as a box jumps.
+
+## Choose a limit
+
+The limit measures the change in center velocity in **source pixels per frame²**.
+For three consecutive visible frames, the guard compares the Euclidean length
+of `c[t] - 2*c[t-1] + c[t-2]` with the limit. Here `c` is the center `(x, y)`.
+
+For example, a center moving horizontally from 100 to 106 to 135 pixels takes
+steps of 6 and 29 pixels. The change is 23. With a limit of 20, the track ends
+at the second frame. **The third sample and all later samples for that ID are
+excluded.** A change of exactly 20 passes. Other IDs continue independently.
+
+Fast, steady motion passes this check. A real turn or camera jolt can trigger it.
+Check the source frames around each cutoff and adjust the limit for the source
+resolution and frame rate. Changing the preview FPS has no effect.
+
+## Try a cutoff on saved tracks
+
+1. Open **Review → Point tracks** or **Review → Object tracks → Bounding boxes**.
+   Load the prediction or correction you want to test and save pending edits.
+2. Select **Jump guard…** and enter a positive limit. Clear **Apply to all tracks
+   in this file** to check only the selected ID.
+3. Choose a new JSON file under `data/` and select **Save proposal and review**.
+   Compare the ending with the original video before saving any manual edits.
+
+The same operation works from the workspace root. Replace the example path
+with your saved [track file](FORMATS.md).
 
 ```bash
-video-annotate process \
-  --source-dir data/videos/rgb/my_collection --tracker ostrack \
-  --max-acceleration 20
+run=data/pseudo-ground-truths/point_tracks/demo/clip.mp4/ostrack
+video-annotate jump-guard --tracks "$run/tracks.json" --max-acceleration 20
+video-annotate render --tracks "$run/corrected-jump/tracks.json" \
+  --output outputs/videos/clip-jump-review.mp4
 ```
 
-`20` is an example limit in **source pixels/frame²**, not pixels/frame or seconds.
-The rule is `||c[t] - 2*c[t-1] + c[t-2]|| > limit`. Constant velocity is allowed;
-legitimate abrupt acceleration can also trigger it. Choose the limit for the
-video's motion and frame rate. `0` disables the inference guard (the default).
+- Omit `--point-ids` to check every ID, or add `--point-ids 7 10` to check
+  just those two tracks. The proposal keeps unselected tracks intact.
+- The default destination is `corrected-jump/tracks.json` beside the input.
+  For a second trial, add `--output "$run/trial-30/tracks.json"` and change
+  the limit. The command refuses to overwrite an existing file.
+- Use a public track collection or a point/box CSV with its JSON sidecar.
+  SAM tracks need a collection containing center samples. Native mask folders
+  alone have no center samples for this command.
 
-In the GUI choose **ostrack → Settings → center_acceleration_limit**. This is
-saved with session settings; no extra permanent toolbar is needed. Guarded runs
-use `ostrack/guarded-accel20/tracks.json` and corresponding video/log folders,
-preserving ordinary `ostrack/tracks.json`. Native cutoff frames and rejected boxes
-are recorded. Review loads the variant selected by the current OSTrack setting.
+The guard uses saved `x, y` values. A hidden or missing frame restarts the
+three-frame check. Retained samples keep their geometry, timestamps and mask
+links. A corrected input supplies the already edited positions. Its editable
+anchors remain in the input. The proposal records the source path and hash,
+selected IDs, limit and cutoffs under `metadata.correction_proposal`, with
+`approved` set to `false`.
 
-## Existing point or object tracks
+The [comparison workflow](USAGE.md#compare-saved-tracks) has its own rule for
+unreviewed boxes in corrected views. Its fixed limit of 60 is independent of
+this proposal and the OSTrack setting below.
 
-Create a separate correction proposal without rerunning any model:
+## Stop OSTrack during inference
+
+Install the [native source patch](#native-source-patch) once. In **Settings →
+Model parameters and motion**, select `ostrack` under **Edit settings for**,
+open **Settings…**, set `center_acceleration_limit` and click **Apply**. Run
+OSTrack from **Track**. The default `0` disables this inference check.
 
 ```bash
-video-annotate jump-guard \
-  --tracks data/path/tracks.json --max-acceleration 20 \
-  --output data/path/corrected-jump/tracks.json
+video-annotate process --source-dir data/videos/rgb/demo \
+  --tracker ostrack --max-acceleration 20
 ```
 
-JSON point/box/mask-center collections and legacy point/box CSV+metadata are
-accepted. Add `--point-ids 7 10` to limit the proposal to selected tracks. By
-default all IDs are checked, and output is `corrected-jump/tracks.json` beside
-the input. Existing input or destination files are never overwritten.
-
-In **Review → Point tracks** or **Review → Object tracks → Bounding boxes**, press
-**Jump guard…**. A small dialog sets the limit, selected/all IDs and destination;
-**Save proposal and review** opens the result. Save current edits first. Native
-SAM mask folders must first be represented as a public track collection; the
-guard does not load SAM or alter mask pixels.
-
-The filter checks three consecutive **visible** source frames, never across
-visibility gaps, absent samples or query starts. It removes the offending sample
-and all later samples of that ID. Retained centers, H/poses, boxes, timestamps
-and mask references stay unchanged. A corrected input's existing estimates
-become the proposal baseline; exact input provenance remains linked by hash,
-and its original editable anchors remain in the input file. The proposal is not
-marked human-approved or automatically applied to the current prediction queue.
-
-Render a proposal directly using `video-annotate render --tracks ...
---output outputs/path/proposal.mp4`, or use review's rendering button. No active
-batch is restarted or filtered automatically by enabling this feature.
+The reference box counts as the first sample. OSTrack checks each candidate
+before updating its state and stops processing that object at the first excess.
+For the example above, the result is `ostrack/guarded-accel20/tracks.json`
+under the video's track directory. The ordinary `ostrack/tracks.json` stays
+intact. Look in `metadata.inference_jump_guard.cutoffs` for each excluded
+frame, measured acceleration and rejected box.
 
 ## Native source patch
 
-For an unpatched OSTrack checkout,
-apply `patches/ostrack-jump-guard.patch` from this tool to the documented pinned
-OSTrack source before enabling the inference guard. This native-only patch is
-independent of its conda environment YAML. Check before applying; do not apply it
-twice. An unpatched model checkout produces a clear error when the limit is enabled.
+Only the inference check requires this patch. Use the [pinned OSTrack
+checkout](OSTRACK.md#installation) and the [included patch](../patches/ostrack-jump-guard.patch).
+From the **Video Annotation source directory**, set `ostrack` to the checkout
+path and check the patch before applying it.
 
 ```bash
-git -C /path/to/OSTrack apply --check /path/to/video-annotation/patches/ostrack-jump-guard.patch
-git -C /path/to/OSTrack apply /path/to/video-annotation/patches/ostrack-jump-guard.patch
+ostrack=/path/to/OSTrack
+patch_file="$PWD/patches/ostrack-jump-guard.patch"
+git -C "$ostrack" apply --check "$patch_file" && git -C "$ostrack" apply "$patch_file"
 ```
+
+If the check fails, inspect the checkout revision and any existing edits.
+`ACCELERATION_GUARD_VERSION = 1` in `lib/test/tracker/ostrack.py` identifies
+the patched version. The worker rejects a positive limit on an unpatched
+checkout. The patch leaves the Conda environment unchanged.
+
+[Annotation workflow](USAGE.md) · [Project overview](../README.md)

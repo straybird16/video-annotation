@@ -88,14 +88,13 @@ class MaskLabeler(PointLabeler):
         header.pack(fill="x")
         self.title = ttk.Label(header, wraplength=1050)
         self.title.pack(anchor="w")
-        ttk.Label(header, text="Prompts use displayed source pixels. Foreground clicks select the object; polygon vertices trace its boundary.", wraplength=1050).pack(anchor="w")
         bar = ttk.Frame(self.root, padding=4)
         bar.pack(fill="x")
-        ttk.Label(bar, text="Frame (0-based):").pack(side="left")
+        ttk.Label(bar, text="Frame").pack(side="left")
         self.frame_entry = ttk.Entry(bar, textvariable=self.frame_var, width=8)
         self.frame_entry.pack(side="left")
         self.controls.append(self.frame_entry)
-        self._button(bar, "Load frame", self.load_frame)
+        self._button(bar, "Go", self.load_frame)
         self._button(bar, "Load saved", self.load_saved)
         self.load_mask_button = self._button(bar, "Load saved mask", self.load_saved_mask)
         self._button(bar, "Undo", self.undo)
@@ -119,12 +118,15 @@ class MaskLabeler(PointLabeler):
                 current=lambda: self.controller.video, select=self.video_selected)
         body = ttk.Frame(self.root)
         body.pack(fill="both", expand=True)
-        self.canvas = tk.Canvas(body, background="#202020", highlightthickness=0)
+        from video_annotation.rgb_tracking.ui import CollapsibleFrame, ScrollableFrame
+        self.canvas = tk.Canvas(body, background="#18242e", highlightthickness=0, height=295)
         self.canvas.pack(side="left", fill="both", expand=True)
-        side = ttk.Frame(body, padding=4)
-        side.pack(side="right", fill="y")
+        inspector = ScrollableFrame(body)
+        inspector.canvas.configure(width=315, height=260)
+        inspector.pack(side="right", fill="y")
+        side = inspector.body
         ttk.Label(side, text="Saved ROIs / current draft").pack(anchor="w")
-        self.listbox = tk.Listbox(side, width=24, height=7, exportselection=False)
+        self.listbox = tk.Listbox(side, width=24, height=3, exportselection=False)
         self.listbox.pack(fill="both", expand=True)
         self.listbox.bind("<<ListboxSelect>>", lambda event: self.action(self.select_roi))
         self.controls.append(self.listbox)
@@ -133,14 +135,14 @@ class MaskLabeler(PointLabeler):
         self.preview_info.pack(fill="x", pady=6)
         ttk.Label(side, text="Preview objects (Ctrl/Shift select)").pack(anchor="w")
         self.preview_ids = []
-        self.preview_list = tk.Listbox(side, width=24, height=4, selectmode="extended", exportselection=False)
+        self.preview_list = tk.Listbox(side, width=24, height=3, selectmode="extended", exportselection=False)
         self.preview_list.pack(fill="x")
         self.controls.append(self.preview_list)
         if annotation_tools:
             self.preview_list.bind('<<ListboxSelect>>', lambda event: self.action(self.preview_selection_changed))
             self.edit_mask_button = self._button(side, 'Edit selected mask', self.edit_selected_mask, side='top')
-        self.save_masks_button = self._button(side, "Save selected masks as ROIs", self.save_preview_references)
-        self.all_rois_button = self._button(side, "Track all saved ROIs", lambda:self.start_processing(all_saved=True))
+        self.save_masks_button = self._button(side, "Save selected masks as ROIs", self.save_preview_references, side="top")
+        self.all_rois_button = self._button(side, "Track all saved ROIs", lambda:self.start_processing(all_saved=True), side="top")
         self.canvas.bind("<Configure>", lambda event: self.redraw())
         self.canvas.bind("<Button-1>", lambda event: self.action(lambda: self.press(event)))
         self.canvas.bind("<B1-Motion>", lambda event: self.action(lambda: self.motion(event)))
@@ -149,7 +151,7 @@ class MaskLabeler(PointLabeler):
         self.canvas.bind("<B3-Motion>", lambda event: self.action(lambda: self.motion(event)) if self.tool_var.get().startswith('Brush') else None)
         self.canvas.bind("<ButtonRelease-3>", lambda event: self.action(lambda: self.release(event)) if self.tool_var.get().startswith('Brush') else None)
         if annotation_tools:
-            self.setup_viewport(bar)
+            self.setup_viewport(timeline, hint=False)
             self.queue_info = ttk.Label(side,text='No queued objects',wraplength=180)
             self.queue_info.pack(fill='x',pady=4)
             self._button(side,'Queue object [N]',self.queue_object,side='top')
@@ -164,6 +166,8 @@ class MaskLabeler(PointLabeler):
         self.tool_selector = ttk.Combobox(tools, textvariable=self.tool_var, values=TOOLS, state="readonly", width=10)
         self.tool_selector.pack(side="left", padx=4)
         self.tool_selector.bind("<<ComboboxSelected>>", lambda event: self.action(self.select_tool))
+        self.tool_selector.bind("<<ComboboxSelected>>",
+                                lambda _: more.set_expanded(True) if self.tool_var.get() == "Text" else None, add="+")
         self.controls.append(self.tool_selector)
         for title, value in (("Foreground", 1), ("Background", 0)):
             button = ttk.Radiobutton(tools, text=title, variable=self.label_var, value=value)
@@ -189,10 +193,9 @@ class MaskLabeler(PointLabeler):
         self.controls.append(self.initialization_selector)
         self._button(model, "Preview segmentation", self.preview)
         self.use_preview_button = self._button(model, "Use preview as exact region", self.use_preview)
-        if annotation_tools:
-            self._button(model, 'Track boxes: OSTrack', lambda: self.start_ostrack(False))
-            self._button(model, 'OSTrack queued / all', lambda: self.start_ostrack(True))
-        text = ttk.Frame(self.root, padding=4)
+        more = CollapsibleFrame(self.root, text="Text prompts, batch tracking and memory", expanded=False)
+        more.pack(fill="x", padx=4)
+        text = ttk.Frame(more.body, padding=4)
         text.pack(fill="x")
         ttk.Label(text, text="SAM3.1 text:").pack(side="left")
         self.text_entry = ttk.Entry(text, textvariable=self.text_var)
@@ -201,7 +204,7 @@ class MaskLabeler(PointLabeler):
         self.controls.append(self.text_entry)
         self.text_button = self._button(text, "Apply text", self.apply_text)
         self.text_var.trace_add("write", self.text_changed)
-        options = ttk.Frame(self.root, padding=4)
+        options = ttk.Frame(more.body, padding=4)
         options.pack(fill="x")
         for title, variable, changed in (("Track after Save & next", self.track_var, "track"), ("Also save MP4 overlay (enables tracking)", self.overlay_var, "overlay")):
             check = ttk.Checkbutton(options, text=title, variable=variable, command=lambda which=changed: self.sync_options(which))
@@ -215,7 +218,11 @@ class MaskLabeler(PointLabeler):
         self.cleanup_check.pack(side="left")
         self.controls.append(self.cleanup_check)
         if annotation_tools:
-            batch = ttk.Frame(self.root, padding=4)
+            boxes = ttk.Frame(more.body, padding=4)
+            boxes.pack(fill="x")
+            self._button(boxes, 'Track boxes: OSTrack', lambda: self.start_ostrack(False))
+            self._button(boxes, 'OSTrack queued / all', lambda: self.start_ostrack(True))
+            batch = ttk.Frame(more.body, padding=4)
             batch.pack(fill="x")
             self._button(batch, "Track batch", lambda:self.start_batch("track"))
             self._button(batch, "Render batch", lambda:self.start_batch("render"))
@@ -227,7 +234,7 @@ class MaskLabeler(PointLabeler):
             self._button(batch, "Memory / limits…", self.memory_settings)
         actions = ttk.Frame(self.root, padding=4)
         actions.pack(fill="x")
-        self._button(actions, "Save ROI", self.save)
+        self._button(actions, "Save ROI", self.save).configure(style="Primary.TButton")
         self.next_button = self._button(actions, "Save & next", self.save_next)
         self._button(actions, "Track saved ROI", self.track_saved)
         self._button(actions, "Previous", lambda: self.navigate(-1))
@@ -356,7 +363,8 @@ class MaskLabeler(PointLabeler):
         self.region_cache_ready = False
         self.preview_masks = {}
         self.reset_preview_edits()
-        self.preview_info.configure(text="Prompt changed; preview again")
+        ready = any(key in prompt for key in ("mask", "bbox_xywh", "polygon_xy", "circle"))
+        self.preview_info.configure(text="Region drawn" if ready else "Preview needed")
         self.sync_motion_controls()
         self.redraw()
 
@@ -390,12 +398,13 @@ class MaskLabeler(PointLabeler):
         self.reset_preview_edits()
         self.region_cache_ready = False
         self.drag_start = self.drag_end = self.brush_mask = self.brush_last = None
-        self.title.configure(text=f"{c.index+1}/{len(c.videos)} · {c.video}\nROI {c.roi_id}: {c.reference_file}")
+        self.title.configure(text=f"{c.video.name}   ·   ROI {c.roi_id}   ·   "
+                             "Click to add foreground. Right-click for background. Choose Polygon to trace a region.")
         self.next_button.configure(text="Save & finish" if c.index == len(c.videos)-1 else "Save & next")
         self.preview_info.configure(text="No model preview")
         self.sync_rois()
         self.sync_motion_controls()
-        self.status.set(c.reference_notice or "Draw/click a prompt, Preview segmentation, then Save ROI or Save & next.")
+        self.status.set(c.reference_notice or "Save drawn regions directly with Save ROI. For clicks or text, preview segmentation first.")
         self.redraw()
 
     def sync_rois(self):
@@ -610,7 +619,7 @@ class MaskLabeler(PointLabeler):
             region = self.brush_mask if self.brush_mask is not None else self.region_mask()
         if region is not None:
             region = region[crop]
-            image[region] = (image[region]*.75 + np.array([30, 220, 240])*.25).astype(np.uint8)
+            image[region] = (image[region]*.55 + np.array([245, 210, 35])*.45).astype(np.uint8)
         if self.preview_masks:
             from .render import draw_masks
             image = draw_masks(image, {key:(self.brush_mask if preview_brush and key == self._brush_preview_id else mask)[crop]

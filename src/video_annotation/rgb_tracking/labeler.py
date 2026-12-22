@@ -431,8 +431,8 @@ class PointLabeler:
         ttk, tk = self.ttk, self.tk
         parent = getattr(self.render_frame, 'body', self.render_frame)
         ttk.Label(parent, text="Overlay video settings", style="Point.Title.TLabel", padding=12).pack(anchor="w")
-        ttk.Label(parent, text="These options apply to annotation overlays, batch rendering and corrected-track previews. "
-                  "They never change tracking results or source frame IDs.", wraplength=1050, padding=(12, 0)).pack(anchor="w")
+        ttk.Label(parent, text="These settings control tracking and review videos. Render combines all available types at source "
+                  "resolution and uses your playback FPS, compression and appearance settings.", wraplength=1050, padding=(12, 0)).pack(anchor="w")
         renders = ttk.Frame(parent, padding=8)
         renders.pack(fill="x")
         self._button(renders, "Choose videos and versions…", lambda: self.notebook.select(self.comparison_frame))
@@ -924,6 +924,7 @@ class PointLabeler:
                                   mask_visible=self.mask_visible_var.get(),
                                   render_options=rendering['render_options'],
                                   video_selection=self.video_toolbar.selection.snapshot(),
+                                  track_view=self.tracking_view.snapshot() if hasattr(self, "tracking_view") else None,
                                   category_tracking=getattr(self, 'capture_category_settings', lambda: None)())
         path = self.files.asksaveasfilename(parent=self.root, title="Save point tracking settings",
                                            defaultextension=".json", filetypes=(("JSON", "*.json"),))
@@ -956,17 +957,14 @@ class PointLabeler:
                 mask_color=self.mask_color_var.get(), mask_alpha=self.mask_alpha_var.get(),
                 mask_visible=self.mask_visible_var.get(),
                 video_selection=self.video_toolbar.selection.snapshot() if hasattr(self, "video_toolbar") else None,
+                track_view=self.tracking_view.snapshot() if hasattr(self, "tracking_view") else None,
                 category_tracking=getattr(self, 'capture_category_settings', lambda: None)())
         loaded = load_settings(path, defaults=current_settings)
         selection = loaded.get("video_selection")
         prepared_selection = None
         if selection is not None and hasattr(self, "video_toolbar"):
             from .video_browser import VideoSelection
-            prepared_selection = VideoSelection(self.controller.videos)
-            from .tapnextpp import ROOT
-            prepared_selection.restore({**selection,
-                "queued": [str(ROOT / item) for item in selection["queued"]],
-                "selected": str(ROOT / selection["selected"]) if selection.get("selected") else None})
+            prepared_selection = VideoSelection.from_session(self.controller.videos, selection, ROOT)
         value = apply_settings(self.processor, loaded)
         if hasattr(self, 'restore_category_settings'):
             self.restore_category_settings(value.get('category_tracking'))
@@ -987,6 +985,8 @@ class PointLabeler:
         self.tracker_var.set(self.processor.backend)
         self.sync_default_radius()
         self.sync_motion_controls()
+        if hasattr(self, 'tracking_view'):
+            self.tracking_view.restore(value.get("track_view"))
         self.redraw()
         source = value.get("source_dir")
         current = getattr(self.controller, "source_dir", None)
@@ -1256,6 +1256,7 @@ class PointLabeler:
         self.photo = self.ImageTk.PhotoImage(image, master=self.root)
         self.canvas.delete("all")
         self.canvas.create_image(left, top, image=self.photo, anchor="nw")
+        from .ui import canvas_label
         rows = []
         for i in self._reference_indices:
             point_id, xy, patch = c.point_ids[i], c.points[i], c.patches[i]
@@ -1264,14 +1265,16 @@ class PointLabeler:
             box = patch.get('bbox_xywh')
             if kind == 'object_center' and box:
                 bx, by, bw, bh = box
-                self.canvas.create_rectangle(*self.transform.to_canvas(bx, by),
-                    *self.transform.to_canvas(bx+bw, by+bh), outline=outline, width=2)
+                bounds = (*self.transform.to_canvas(bx, by), *self.transform.to_canvas(bx+bw, by+bh))
+                self.canvas.create_rectangle(*bounds, outline="#112233", width=4)
+                self.canvas.create_rectangle(*bounds, outline=outline, width=2)
             elif kind != 'physical':
                 rx, ry = patch["radius"] * dw / self.transform.width, patch["radius"] * dh / self.transform.height
+                self.canvas.create_oval(x-rx, y-ry, x+rx, y+ry, outline="#112233", width=3)
                 self.canvas.create_oval(x-rx, y-ry, x+rx, y+ry, outline=outline, width=1)
             self.canvas.create_oval(x-5, y-5, x+5, y+5, outline="black", width=4)
             self.canvas.create_oval(x-4, y-4, x+4, y+4, outline=outline, width=2)
-            self.canvas.create_text(x+9, y-9, text=str(point_id), fill=outline, anchor="sw")
+            canvas_label(self.canvas, x+9, y-9, text=str(point_id), fill=outline, anchor="sw")
             rows.append(f"#{point_id}   ({xy[0]:.0f}, {xy[1]:.0f})" + ("   mask" if patch.get('mask') is not None else ""))
         if tuple(rows) != self.listbox.get(0, 'end'):
             self.listbox.delete(0, 'end')
@@ -1493,7 +1496,12 @@ class PointLabeler:
     def save(self):
         self._frame_matches()
         reference = self.controller.save()
-        self.status.set(f"Saved {len(reference['points_xy'])} references across {len(set(reference.get('point_frames', [reference['frame']])))} reference frame(s): {reference_path(self.controller.video, source_root=getattr(self.controller, 'source_root', None))}")
+        from .tapnextpp import ROOT
+        path = reference_path(self.controller.video, source_root=getattr(self.controller, 'source_root', None))
+        starts = len(set(reference.get('point_frames', [reference['frame']])))
+        count = len(reference['points_xy'])
+        self.status.set(f"Saved {count} reference{'s' if count != 1 else ''} across {starts} "
+                        f"frame{'s' if starts != 1 else ''}  ·  {path.relative_to(ROOT)}")
 
     def navigate(self, step):
         index = self.controller.index + step
