@@ -11,13 +11,14 @@ Select a type and use the timeline or enter a frame number. Each reference start
 | Object box | Drag from one corner of the object to the opposite corner. Esc cancels a draft. Use SAM masks for separate mask prompts. |
 
 ## 2. Track
-Choose Current video, Queue or All videos and check the feature types. By feature type uses KLT-template for patches, TAPNext++ for points and OSTrack for boxes. Saved tracker preferences apply. Choose one model to override them.
+Choose Current video, Queue or All videos and check the feature types. By feature type uses KLT-template for patches, TAPNext++ for points and OSTrack for boxes. Saved tracker preferences apply. Choose one model to override them. Online BootsTAPIR follows 3D points in the image. It uses the current and earlier frames and does not measure depth. Select 3D points, choose Online BootsTAPIR, then Start tracking.
 For a first CPU-only run, try one planar patch with KLT-template. Other models need their own installations. Settings → Model parameters and motion lets you edit the model parameters. Hover over a parameter name for help.
 Outputs go under data/pseudo-ground-truths. A prompt lists existing predictions before replacement. Choosing No cancels the whole run. Replacing predictions can make older corrections incompatible.
 
 ## 3. Review
 Choose Point tracks or Object tracks, then choose the saved model and type. All in type shows neighboring tracks. Single track lets you advance a chosen number of frames after a correction.
-Select a track ID and choose Track start. Click to place a point anchor. Drag a box to move it or enable Draw / resize to replace it. Check the interpolation and the end behavior, then save corrections to a separate version. Original opens the model output. Reload opens available corrections for the selected model.
+Select a track ID and choose Track start. Click to place a point anchor. Drag a box to move it or enable Draw / resize to replace it. Place a second anchor and check the frames in between. Save both versions keeps an editable Interpolated copy with the in-between frames filled in, plus a Smoothed copy that reduces jitter and holds your anchors fixed.
+Choose Version to see Original, Interpolated or Smoothed. Edit anchors in Interpolated. Render selected MP4 makes a video of the chosen track file. Keep Source speed checked for the original frame rate.
 
 ## Keyboard and mouse
 

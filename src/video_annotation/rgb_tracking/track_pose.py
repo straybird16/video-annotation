@@ -105,7 +105,7 @@ def read_point_pose_tracks(tracks,*,video=None,source=None,gap_seconds=0.,gap_ne
     shown&=np.all((positions>=0)&(positions<[source['width'],source['height']]),axis=-1)
     shown,_=apply_lifecycle(np.asarray(frames),ids,positions,shown,source['fps'],
         metadata.get('track_policy',{}).get('reacquire_seconds',.5) if reacquire_seconds is None else reacquire_seconds,
-        metadata.get('manual_edits',{}).get('anchors'), start_frames=metadata.get('query_frames'),
+        (metadata.get('manual_edits') or metadata.get('qa_anchor_provenance',{})).get('anchors'), start_frames=metadata.get('query_frames'),
         point_modes=resolve_point_modes(metadata))
     rows_by_frame={frame:{} for frame in frames};reports={}
     reference_map=metadata.get('pose_references',{})

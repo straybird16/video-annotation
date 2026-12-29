@@ -21,7 +21,7 @@ from .annotations import read_reference, sequence_id, validate_reference
 from .tapnextpp import (CHECKPOINTS, DEFAULT_REPO, ROOT, Tracker, chunks, contained_path,
                        query_tensor_array, track_paths, video_frames, write_json)
 from .video_geometry import DISPLAY_COORDINATE_SPACE, VIDEO_GEOMETRY_VERSION, display_rotation
-from .backends import BACKENDS, close_tracker, make_tracker, validate_backend_options
+from .backends import BACKENDS, NEURAL_POINTS, close_tracker, make_tracker, validate_backend_options
 
 WARP_COLUMNS = tuple(f"warp_h{i}{j}" for i in range(3) for j in range(3))
 POSE_COLUMNS = ("rotation_degrees", "scale", "pose_valid", "rotation_valid", "scale_valid",
@@ -138,14 +138,14 @@ def _export_tracks(video, points, frame, output, tracker, *, batch_size,
     tracker.reset()
     if hasattr(tracker, "set_stream_timing"):
         tracker.set_stream_timing(source['fps'], reacquire_seconds)
-    if patch_regions is not None and getattr(tracker, "name", "tapnextpp") != "tapnextpp":
+    if patch_regions is not None and name not in NEURAL_POINTS:
         tracker.set_patch_regions(*patch_regions)
     provenance = provenance if provenance is not None else tracker.provenance()
     output.parent.mkdir(parents=True, exist_ok=True)
     temporary = output.with_name(f".{output.name}.{uuid4().hex}.partial")
     sidecar = output.with_suffix(".json")
     temporary_metadata = temporary.with_name(temporary.name + ".json")
-    classical = name != "tapnextpp"
+    classical = name not in NEURAL_POINTS
     score_column = "quality_score" if classical else "visibility_logit"
     quality = output.with_name(output.stem + ".quality.csv") if classical else None
     temporary_quality = temporary.with_name(temporary.name + ".quality.csv") if classical else None
@@ -177,7 +177,10 @@ def _export_tracks(video, points, frame, output, tracker, *, batch_size,
                     raise ValueError("tracker returned non-finite points or scores")
                 native_valid = logits > 0
                 inside = np.all((xy >= 0) & (xy < [source['width'], source['height']]), axis=-1)
-                accepted = np.array([lifecycle.step(frame + processed + i, native_valid[i] & inside[i])
+                allowed = native_valid & inside
+                if name == "bootstapir" and processed == 0:
+                    allowed[0] = True  # Saved references are pinned even on low confidence.
+                accepted = np.array([lifecycle.step(frame + processed + i, allowed[i])
                                      for i in range(len(batch))])
                 if classical:
                     logits = np.where(accepted, logits, -np.maximum(np.abs(logits), 1e-12))
@@ -248,7 +251,8 @@ def _export_tracks(video, points, frame, output, tracker, *, batch_size,
                 for i in range(len(batch)):
                     for point in range(xy.shape[1]):
                         row = diagnostic_rows.get((i, point), {})
-                        writer.writerow([frame + processed + i, point_ids[point], *xy[i, point],
+                        center = points[point] if name == "bootstapir" and processed + i == 0 else xy[i, point]
+                        writer.writerow([frame + processed + i, point_ids[point], *center,
                                          int(accepted[i, point]), float(logits[i, point]),
                                          *((row.get(key) for key in POSE_COLUMNS) if classical else
                                            (int(native_valid[i, point]), *xy[i, point]))])
@@ -324,6 +328,10 @@ def _export_tracks(video, points, frame, output, tracker, *, batch_size,
         else:
             metadata.update(resolution=tracker.resolution, precision=tracker.precision,
                 model=provenance, visibility="visible means native logit > 0 and center inside source; later reappearances retained; native_visible/logit and raw centers retained for all requested frames; logits are not calibrated confidence")
+            if name == "bootstapir":
+                metadata.update(visibility="Pinned queries, then in-bounds centers with native confidence > 0.5. "
+                                "Later reappearances retained. Raw positions and native visibility preserved.",
+                                score_kind="Log odds of sigmoid(-occlusion) times sigmoid(-expected distance), uncalibrated")
         # Postprocess only the completed, lifetime-trimmed export. Filtered
         # centers must never feed the recurrent model or bridge lost intervals.
         smoothing_seconds = (getattr(tracker, "smoothing_seconds", .1) if not classical else
@@ -512,7 +520,7 @@ def artifact_paths(video, backend="tapnextpp", *, motion_model="similarity"):
         raise ValueError(f"unknown point tracker: {backend}")
     if motion_model not in ("similarity", "affine", "homography", "adaptive"):
         raise ValueError(f"unknown point motion model: {motion_model}")
-    if backend in ("tapnextpp", "klt") and motion_model != "similarity":
+    if backend in (*NEURAL_POINTS, "klt") and motion_model != "similarity":
         raise ValueError(f"{backend} does not fit a geometric motion model")
     model_suffix = Path() if motion_model == "similarity" else Path(motion_model)
     return {
@@ -608,6 +616,12 @@ class Processor:
         self.batch_size = requested or (32 if self.backend == "tapnextpp" and updated["resolution"] == 256 else 1)
 
     def runtime_identity(self):
+        if self.backend == "bootstapir":
+            from . import bootstapir
+            path = bootstapir.checkpoint_path()
+            stat = path.stat()
+            return [bootstapir.REVISION, bootstapir.DIGEST, stat.st_size, stat.st_mtime_ns,
+                    file_digest(bootstapir.__file__), file_digest(__file__)]
         if self.backend != "tapnextpp":
             import cv2
             package = Path(__file__).parent
@@ -706,6 +720,14 @@ class Processor:
             return BoxProcessor(self.backend_options, max_frames=self.max_frames).process_all(videos,
                 mode=mode, overlay_fps=overlay_fps, max_width=max_width, progress=progress, cancel=cancel,
                 force=force, render_options=render_options, corrected_name=corrected_name)
+        if self.backend == "bootstapir" and mode != "render":
+            # CLI batches must honor the same per-reference readiness and
+            # overwrite guards as the Track tab, including mixed videos.
+            from .model_jobs import plan_tracking, run_tracking
+            plan = plan_tracking(self, videos, ("physical",))
+            return run_tracking(self, plan, mode=mode, overwrite=force,
+                                overlay_fps=overlay_fps, max_width=max_width,
+                                progress=progress, cancel=cancel, render_options=render_options)
         if mode not in ('track', 'render', 'both'):
             raise ValueError('Batch mode must be track, render or both')
         if self._processing:
@@ -767,6 +789,9 @@ class Processor:
         source = probe_video(video)[0]
         reference = (read_reference(video, source["width"], source["height"], source=source, source_root=self.source_root) if reference is None
                      else validate_reference(reference, video, source["width"], source["height"], source=source))
+        if self.backend == "bootstapir":
+            from .bootstapir import physical_reference
+            reference = physical_reference(reference)
         if reference["frame"] >= source["number_of_frames"]:
             raise ValueError("saved reference frame is outside the source video")
         paths = output_paths or self.paths_for(video)
@@ -801,7 +826,7 @@ class Processor:
                       display_rotation(existing) == display_rotation(source) and
                       existing.get("tracks_bytes") == paths["tracks"].stat().st_size and
                       existing.get("input_signature") == signature)
-        if reused and self.backend != "tapnextpp":
+        if reused and self.backend not in NEURAL_POINTS:
             quality = paths["tracks"].with_name(paths["tracks"].stem + ".quality.csv")
             reused = bool(existing.get("quality_file") == quality.name and quality.is_file() and
                           existing.get("quality_bytes") == quality.stat().st_size and
@@ -833,6 +858,7 @@ class Processor:
             if self.tracker is None:
                 if progress:
                     progress("Loading TAPNext++ and checkpoint provenance (once per session)…" if self.backend == "tapnextpp"
+                             else "Verifying and loading Online BootsTAPIR…" if self.backend == "bootstapir"
                              else f"Initializing {self.backend} on CPU…")
                 tracker = (self.factory(**self.options) if self.backend == "tapnextpp"
                            else make_tracker(self.backend, self.backend_options))
@@ -859,7 +885,7 @@ class Processor:
             labels = normalize_point_labels(reference.get('point_labels'), len(reference['points_xy']))
             metadata = json.loads(metadata_file.read_text())
             if metadata.get('point_labels') != labels or output_paths is not None:
-                if output_paths is not None:
+                if output_paths is not None or self.backend == 'bootstapir':
                     metadata['model_category'] = labels[0]['category']
                 metadata['point_labels'] = labels
                 write_json(metadata_file, metadata)

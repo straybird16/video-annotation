@@ -18,6 +18,9 @@ from .workflow import archive_files, check_cancel
 from .video_geometry import DISPLAY_COORDINATE_SPACE, VIDEO_GEOMETRY_VERSION, display_rotation
 
 
+RENDER_VERSION = 8
+
+
 def _stored_point_groups(tracks):
     from .track_json import materialize_tracks
     tracks = materialize_tracks(tracks)
@@ -213,7 +216,8 @@ def render_tracks(tracks, output, *, fps=120., max_width=1280, force=False,
     from .render_options import normalize_render_options
     options = normalize_render_options(render_options)
     from .track_json import materialize_tracks
-    tracks = materialize_tracks(contained_path(tracks, "data"))
+    public_tracks = contained_path(tracks, "data")
+    tracks = materialize_tracks(public_tracks)
     output = contained_path(output, "outputs")
     if output.suffix.lower() != ".mp4":
         raise ValueError("overlay output must be a portable .mp4 file")
@@ -243,13 +247,13 @@ def render_tracks(tracks, output, *, fps=120., max_width=1280, force=False,
         reacquire_seconds = metadata.get('track_policy', {}).get('reacquire_seconds', .5)
     lifecycle = TrackLifecycle(metadata['point_ids'], source['fps'], reacquire_seconds,
                                start_frames=metadata.get('query_frames'), point_modes=resolve_point_modes(metadata))
-    manual_anchors = metadata.get('manual_edits', {}).get('anchors', {})
+    manual_anchors = (metadata.get('manual_edits') or metadata.get('qa_anchor_provenance', {})).get('anchors', {})
     resets = {}
     for identity, anchors in manual_anchors.items():
         for anchor in anchors:
             if anchor.get('visible') is True:
                 resets.setdefault(anchor['frame'], []).append(int(identity))
-    signature = hashlib.sha256(json.dumps({"version": VIDEO_GEOMETRY_VERSION, "render_version": 7,
+    signature = hashlib.sha256(json.dumps({"version": VIDEO_GEOMETRY_VERSION, "render_version": RENDER_VERSION,
         "tracks": [tracks.stat().st_size, tracks.stat().st_mtime_ns],
         "metadata": metadata, "source": [video.stat().st_size, video.stat().st_mtime_ns],
         "fps": fps, "max_width": max_width, 'render_options': options,
@@ -370,12 +374,12 @@ def render_tracks(tracks, output, *, fps=120., max_width=1280, force=False,
             archive_files([path, sidecar], output.parent.name)
             temporary[view].replace(path)
             result = dict(output=str(path), reused=False, frames=processed, view=view,
-                source_frame_start=start, fps=fps, source=str(video), tracks=str(tracks),
+                source_frame_start=start, fps=fps, source=str(video), tracks=str(public_tracks),
                 width=size[0], height=size[1], source_identity_verified=identity_verified,
                 image_size_before_even_padding=[dw, dh],
                 timing='CFR sanity preview: one source frame per output frame; FPS changes preview speed, not labels or alignment',
                 codec='H.264 libx264', pixel_format='yuv420p', faststart=True,
-                render_options=options, track_frames=total_frames, render_version=6,
+                render_options=options, track_frames=total_frames, render_version=RENDER_VERSION,
                 pose_overlay=pose_data is not None and view in ('combined', 'planar'),
                 reacquire_seconds=lifecycle.seconds, output_bytes=path.stat().st_size, input_signature=signature)
             write_json(sidecar, result)

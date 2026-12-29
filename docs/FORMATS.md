@@ -102,6 +102,7 @@ These examples are relative to `data/pseudo-ground-truths/point_tracks/<video-ke
 | --- | --- |
 | KLT-template with adaptive motion | `klt-template/adaptive/points.csv` |
 | TAPNext++ | `tapnextpp/points.csv` |
+| Online BootsTAPIR | `bootstapir/points.csv` |
 | [OSTrack](OSTRACK.md) | `ostrack/tracks.json` |
 | SAM objects from **Track** | `categorized/sam31/tracks.json` or `categorized/sam21/tracks.json` |
 | CLI `process --by-category` | `categorized/tracks.json` for the selected categories |

@@ -12,6 +12,16 @@
     "checkpoint": "checkpoints/sam3.1/sam3.1_multiplex.pt",
     "patch": "patches/sam31-native-inference.patch"
   },
+  "bootstapir": {
+    "name": "Online BootsTAPIR",
+    "url": "https://github.com/google-deepmind/tapnet.git",
+    "commit": "730cda1c730877cfedbe01bf87fb1cadb78a565d",
+    "directory": "TAPNextPP",
+    "checkpoint": "checkpoints/bootstapir/causal_bootstapir_checkpoint.pt",
+    "checkpoint_url": "https://storage.googleapis.com/dm-tapnet/bootstap/causal_bootstapir_checkpoint.pt",
+    "bytes": 218887028,
+    "sha256": "87c1e752cf5ce56e3e2f7da460aeb4d40fc826d04ef2939bade86a5c7495377f"
+  },
   "tapnextpp": {
     "url": "https://github.com/google-deepmind/tapnet.git",
     "commit": "730cda1c730877cfedbe01bf87fb1cadb78a565d",

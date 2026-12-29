@@ -42,6 +42,47 @@ class ComparisonSourcesTest(unittest.TestCase):
             physical.write_text(physical.read_text().replace('1.0', '2.25'))
             self.assertEqual(list(discover(video, workspace)), ['original'])
 
+    def test_paired_save_preserves_earlier_edits_to_untouched_tracks(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            video = root/'data/videos/rgb/test.mp4'
+            video.parent.mkdir(parents=True)
+            video.touch()
+            folder = root/'data/pseudo-ground-truths/point_tracks/test.mp4/bootstapir'
+
+            def digest(path):
+                return hashlib.sha256(path.read_bytes()).hexdigest()
+
+            def write(parent, **fields):
+                parent.mkdir(parents=True)
+                path = parent/'points.csv'
+                path.write_text('frame,point_id,x,y,visible\n0,1,2,3,1\n0,2,4,5,1\n')
+                path.with_suffix('.json').write_text(json.dumps(dict(
+                    source_video=os.path.relpath(video, parent), point_ids=[1, 2],
+                    query_frame=0, frames=1, model_category='physical', **fields)))
+                return path
+
+            base = write(folder)
+            for i in (1, 2):
+                plain = write(folder/'corrected'/str(i), manual_edits=dict(
+                    base_tracks='../../points.csv', base_tracks_sha256=digest(base),
+                    anchors={str(i): [dict(frame=0, visible=True)]}))
+                os.utime(plain, (i*100, i*100))
+                smooth = write(plain.parent/'smoothed', review_version='smoothed',
+                               trajectory_smoothing=dict(window_frames=7),
+                               pose_provenance=dict(source_tracks='../points.csv',
+                                   source_tracks_sha256=digest(plain),
+                                   source_metadata_sha256=digest(plain.with_suffix('.json'))))
+            versions = discover(video, root)
+            for name in (LATEST, LATEST_SMOOTH):
+                expected = {folder/'corrected'/str(i)/('smoothed' if name == LATEST_SMOOTH else '')/'points.csv': (i,)
+                            for i in (1, 2)}
+                self.assertEqual({edit.path: edit.point_ids for edit in versions[name].edits}, expected)
+            # Metadata can change without any movement, e.g. edited visibility notes.
+            side = plain.with_suffix('.json')
+            side.write_text(side.read_text() + '\n')
+            self.assertNotIn(smooth, discover(video, root)[LATEST_SMOOTH].input_paths)
+
     def test_newer_box_sibling_only_replaces_edited_ids_and_keeps_deletion(self):
         with TemporaryDirectory() as tmp, patch('video_annotation.rgb_tracking.tapnextpp.ROOT', Path(tmp)):
             root = Path(tmp)

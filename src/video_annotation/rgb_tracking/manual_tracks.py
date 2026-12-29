@@ -137,6 +137,8 @@ class TrackEdits:
         return [point for point in self.point_ids if point not in self.deleted_ids]
 
     def _checkpoint(self):
+        if self.metadata.get("review_version") == "smoothed":
+            raise ValueError("Switch to Interpolated to edit anchors")
         self._undo.append((deepcopy(self.anchors), self.deleted_ids.copy()))
 
     def delete_track(self, point_id):
@@ -152,6 +154,7 @@ class TrackEdits:
         inside = np.all((self.original_xy >= 0) & (self.original_xy < [self.width, self.height]), axis=-1)
         self.original_lifecycle_visible, _ = apply_lifecycle(self.frames, self.point_ids, self.original_xy,
             self.original_visible & inside, self.source_fps, self.reacquire_seconds,
+            anchors=self.metadata.get("qa_anchor_provenance", {}).get("anchors"),
             start_frames=self.query_frames, point_modes=self.point_modes)
         self.original_lifecycle_visible.setflags(write=False)
 
@@ -275,7 +278,8 @@ class TrackEdits:
             visible[:, self._point_index[identity]] = False
             labels[:, self._point_index[identity]] = "deleted"
         accepted, self.track_policy = apply_lifecycle(self.frames, self.point_ids, xy,
-            visible & inside, self.source_fps, self.reacquire_seconds, self.anchors,
+            visible & inside, self.source_fps, self.reacquire_seconds,
+            self.metadata.get("qa_anchor_provenance", {}).get("anchors") if self.metadata.get("review_version") == "smoothed" else self.anchors,
             start_frames=self.query_frames, point_modes=self.point_modes)
         # Retain declared original endings; a full logical video range is not
         # evidence that the native tracker produced rows after its cutoff.

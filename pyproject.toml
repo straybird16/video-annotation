@@ -12,6 +12,7 @@ dependencies = ["numpy>=1.24", "opencv-python>=4.8", "pillow>=10", "scipy>=1.10"
 
 [project.optional-dependencies]
 models = ["torch>=2.5", "torchvision"]
+bootstapir = ["torch>=2.5", "einshape==1.0", "dm-tree==0.1.10"]
 
 [project.scripts]
 video-annotate = "video_annotation.__main__:main"

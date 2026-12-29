@@ -56,7 +56,11 @@ def settings_fields(processor, *, overlay_fps=120, max_width=1280):
                "template_mode": ("correlation", "legacy_ecc"),
                "tracking_policy": ("combined", "accuracy", "fast"),
                "resolution": (256, 512), "precision": ("auto", "none", "float16", "bfloat16")}
-    if backend == 'ostrack':
+    if backend == 'bootstapir':
+        defaults = {"device": "cuda"}
+        current = processor.backend_options
+        choices["device"] = ("cuda", "cpu")
+    elif backend == 'ostrack':
         from .ostrack import options_for
         defaults = options_for()
         current = processor.backend_options
@@ -171,7 +175,7 @@ class PointLabeler:
         self.category_sam_var = tk.StringVar(value='sam31')
         self.category_score_var = tk.StringVar(value='0.85')
         self.restore_category_settings(category_tracking if category_tracking is not None else
-                                       {"enabled": current_backend != "ostrack"})
+                                       {"enabled": current_backend not in ("ostrack", "bootstapir")})
         self.mask_color_var = tk.StringVar(value=mask_color)
         self.mask_alpha_var = tk.DoubleVar(value=mask_alpha)
         self.mask_visible_var = tk.BooleanVar(value=mask_visible)
@@ -722,7 +726,7 @@ class PointLabeler:
         options = getattr(self.processor, "backend_options", {})
         if backend in ("klt-affine", "klt-template"):
             return f"{backend} ({options.get('motion_model', 'similarity')})"
-        return backend
+        return "Online BootsTAPIR" if backend == "bootstapir" else backend
 
     def sync_motion_controls(self):
         """Show applied backend settings and restore only applicable idle controls."""
@@ -897,12 +901,20 @@ class PointLabeler:
             state["timer"] = None
             tip = self.tk.Toplevel(widget)
             tip.overrideredirect(True)
-            tip.geometry(f"+{widget.winfo_rootx()+15}+{widget.winfo_rooty()+widget.winfo_height()+4}")
+            tip.withdraw()
             self.ttk.Label(tip, text=help_text or parameter_help(name), padding=8, wraplength=480,
                            relief="solid").pack()
+            tip.update_idletasks()
+            x = min(widget.winfo_rootx() + 15, widget.winfo_screenwidth() - tip.winfo_reqwidth())
+            y = widget.winfo_rooty() + widget.winfo_height() + 4
+            if y + tip.winfo_reqheight() > widget.winfo_screenheight():
+                y = widget.winfo_rooty() - tip.winfo_reqheight() - 4
+            tip.geometry(f"+{max(0, x)}+{max(0, y)}")
+            tip.deiconify()
             state["window"] = tip
         widget.bind("<Enter>", lambda event: state.update(timer=widget.after(450, show)), add="+")
         widget.bind("<Leave>", hide, add="+")
+        widget.bind("<ButtonPress>", hide, add="+")
         widget.bind("<Destroy>", hide, add="+")
 
     def show_parameter_help(self, parent=None):
@@ -1143,7 +1155,7 @@ class PointLabeler:
                 detail = 'Mask bounds' if masked else 'Object box'
                 self.patch_status.set(f'{detail} · {box[2]:.0f} × {box[3]:.0f} px')
             elif kind == 'physical':
-                self.patch_status.set('TAPNext++ uses only the point. Patch settings are optional.')
+                self.patch_status.set('Online BootsTAPIR and TAPNext++ need only the point.')
             else:
                 self.patch_status.set("Masked patch" if masked else "Whole circular patch")
 

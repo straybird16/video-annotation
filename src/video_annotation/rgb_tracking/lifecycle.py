@@ -6,6 +6,8 @@ from pathlib import Path
 
 import numpy as np
 
+from .backends import NEURAL_POINTS
+
 DEFAULT_REACQUIRE_SECONDS = 0.5
 POINT_MODES = ('bounded', 'retain_native')
 
@@ -20,7 +22,7 @@ def resolve_point_modes(metadata, point_ids=None, *, backend=None):
     stored = metadata.get('track_policy', {}).get('point_modes', {})
     if not isinstance(stored, dict) or any(mode not in POINT_MODES for mode in stored.values()):
         raise ValueError('Point lifetime modes must be bounded or retain_native')
-    default = 'retain_native' if (backend or metadata.get('tracker')) == 'tapnextpp' else 'bounded'
+    default = 'retain_native' if (backend or metadata.get('tracker')) in NEURAL_POINTS else 'bounded'
     return {str(identity): stored.get(str(identity), stored.get(identity, default)) for identity in ids}
 
 

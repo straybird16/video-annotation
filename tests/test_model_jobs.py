@@ -31,6 +31,51 @@ class ModelJobTests(unittest.TestCase):
                                 dict(radius=12, bbox_xywh=[17, 11, 12, 16]), dict(radius=10)])
         self.processor = Processor(backend='klt')
 
+    def test_reference_save_in_nested_workspace_excludes_runtime_paths(self):
+        workspace = self.root/'outputs'/'example'
+        video = make_video(workspace/'data/videos/a.mp4')
+        with ExitStack() as stack:
+            for module in ('tapnextpp', 'reference_store', 'annotations'):
+                stack.enter_context(patch(f'video_annotation.rgb_tracking.{module}.ROOT', workspace))
+            save_reference(video, 0, [[18, 24]], 64, 48)
+            side, = (workspace/'data/reference').rglob('points.json')
+            self.assertNotIn('_reference_path', side.read_text())
+            self.assertNotIn(str(workspace), side.read_text())
+
+    def test_online_bootstapir_is_physical_only_and_preserves_later_starts(self):
+        from video_annotation.rgb_tracking.labeler import settings_fields
+        from video_annotation.rgb_tracking.lifecycle import resolve_point_modes
+        self.processor.set_backend("bootstapir")
+        with self.assertRaisesRegex(ValueError, "3D points"):
+            plan_tracking(self.processor, [self.video], ["planar", "object_center"])
+        job, = plan_tracking(self.processor, [self.video], ["physical"]).jobs
+        self.assertEqual(job.reference["point_ids"], [6, 14])
+        self.assertEqual(job.reference["point_frames"], [1, 2])
+        self.assertEqual(job.tracks.parts[-2:], ("bootstapir", "points.csv"))
+        self.assertEqual(resolve_point_modes(job.reference, backend=job.backend),
+                         {"6": "retain_native", "14": "retain_native"})
+        self.assertEqual(settings_fields(self.processor)["device"]["choices"], ("cuda", "cpu"))
+        self.assertIsNone(self.processor.tracker)
+
+    def test_bootstapir_verification_matches_published_model_spec(self):
+        from video_annotation.rgb_tracking import bootstapir
+        spec = json.loads((Path(__file__).resolve().parents[1]/"models.json").read_text())["bootstapir"]
+        self.assertEqual(spec["commit"], bootstapir.REVISION)
+        self.assertEqual(spec["sha256"], bootstapir.DIGEST)
+        self.assertEqual(spec["bytes"], bootstapir.CHECKPOINT_BYTES)
+        self.assertEqual(Path(spec["checkpoint"]).name, bootstapir.CHECKPOINT)
+
+    def test_online_bootstapir_refuses_changed_buffer(self):
+        from hashlib import sha256
+        from unittest.mock import Mock
+        from video_annotation.rgb_tracking import bootstapir
+        path = Mock()
+        path.stat.return_value.st_size = bootstapir.CHECKPOINT_BYTES
+        path.read_bytes.side_effect = [b"good", b"bad"]
+        with patch.object(bootstapir, "DIGEST", sha256(b"good").hexdigest()):
+            with self.assertRaisesRegex(ValueError, "changed while reading"):
+                bootstapir.verified_snapshot(path)
+
     def test_auto_preflight_and_box_filter(self):
         route = CategoryProcessor(self.processor)
         plan = plan_tracking(route, [self.video], ['planar', 'physical', 'object_center'])

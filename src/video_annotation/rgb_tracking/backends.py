@@ -1,5 +1,6 @@
 """Lazy point-tracker selection; classical CPU tracking never imports Torch."""
-BACKENDS = ("klt", "klt-affine", "klt-template", "tapnextpp", "ostrack")
+BACKENDS = ("klt", "klt-affine", "klt-template", "tapnextpp", "ostrack", "bootstapir")
+NEURAL_POINTS = ("tapnextpp", "bootstapir")
 DEFAULT_BACKEND = "klt-template"
 
 
@@ -20,6 +21,10 @@ def validate_backend_options(name, options=None):
         options = {}
     if not isinstance(options, dict):
         raise ValueError("tracker options must be a JSON object")
+    if name == "bootstapir":
+        if set(options) - {"device"} or options.get("device", "cuda") not in ("cpu", "cuda"):
+            raise ValueError("Online BootsTAPIR accepts only device=cuda or cpu")
+        return {"device": options.get("device", "cuda")}
     if name == "ostrack":
         from .ostrack import options_for
         return options_for(options)
@@ -36,6 +41,9 @@ def validate_backend_options(name, options=None):
 
 def make_tracker(name, options=None, **tap_options):
     options = validate_backend_options(name, options)
+    if name == "bootstapir":
+        from .bootstapir import Tracker
+        return Tracker(**options)
     if name == "tapnextpp":
         from .tapnextpp import Tracker
         return Tracker(**tap_options)

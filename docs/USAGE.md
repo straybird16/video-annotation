@@ -39,7 +39,7 @@ target. A target that enters later can start on its own frame.
 For a patch, include enough texture to distinguish it from its neighbors.
 If the circle crosses a moving boundary, use **Edit patch mask** and brush
 away the background. **Fit circle to mask** also moves the center. Skip that
-step when the exact landmark must stay fixed. TAPNext++ only uses the point.
+step when the exact landmark must stay fixed. TAPNext++ and Online BootsTAPIR use only the point.
 
 ![3D point view at frame 3 with the tip of the mast selected](images/landmarks.png)
 
@@ -71,7 +71,9 @@ and box are still available to track later.*
    for patches and [TAPNext++](OPTIONAL_MODELS.md#tapnext) for 3D points.
    Check **Objects** for [OSTrack](OSTRACK.md) or your installed SAM version.
    Saved tracker preferences take priority. Selecting a specific model overrides
-   automatic routing and limits the available feature types.
+   automatic routing and limits the available feature types. For a local
+   [Online BootsTAPIR](OPTIONAL_MODELS.md#online-bootstapir) run, choose
+   that model and check **3D points**.
 4. Choose **Start tracking**. If predictions exist, read the list before
    agreeing to replace them. **No** cancels the run. Replacing a prediction
    can make previous corrections incompatible. An empty folder alone does

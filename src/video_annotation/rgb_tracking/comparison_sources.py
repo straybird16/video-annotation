@@ -118,7 +118,7 @@ def _matches(video, path):
 
 def _root_sources(folder):
     native = folder/'categorized/native'
-    for p in (native/'physical/points.csv', folder/'tapnextpp/points.csv',
+    for p in (native/'physical/points.csv', folder/'tapnextpp/points.csv', folder/'bootstapir/points.csv',
               native/'planar/points.csv', folder/'klt-template/adaptive/points.csv',
               folder/'categorized/tracks.json', folder/'ostrack/tracks.json'):
         if _has(p):
@@ -205,6 +205,7 @@ def _original_sources(folder, video, mask_folder):
     # Feature-specific GUI runs can cross models, e.g. physical KLT alongside
     # physical TAPNext++. The first stream claiming a stable ID owns its rows.
     # Keep older grouped exports as fallbacks for IDs the user did not rerun.
+    add(folder/'bootstapir/points.csv', 'physical')
     for backend in ('klt', 'klt-affine', 'klt-template', 'tapnextpp'):
         parent = folder/backend
         for pattern in ('points.csv', '*/points.csv', '*/*/points.csv'):
@@ -239,7 +240,7 @@ def _original_sources(folder, video, mask_folder):
 
 
 def _candidate_families(folder, extra_parents=()):
-    parents = (folder/'categorized/native/physical', folder/'categorized', folder/'tapnextpp', *extra_parents)
+    parents = (folder/'categorized/native/physical', folder/'categorized', folder/'tapnextpp', folder/'bootstapir', *extra_parents)
     for parent in dict.fromkeys(parents):
         if not parent.is_dir():
             continue
@@ -248,9 +249,12 @@ def _candidate_families(folder, extra_parents=()):
                 continue
             # Named saves may be immediate children or one level below corrected.
             # Only explicit provenance below can qualify one as a correction.
-            for version_folder in (child, *sorted(p for p in child.iterdir() if p.is_dir()
-                       and not p.name.startswith('.') and p.name not in ('working', 'provisional_export')
-                       and 'precheck' not in p.name)):
+            subdirs = sorted(p for p in child.iterdir() if p.is_dir()
+                             and not p.name.startswith('.') and p.name not in ('working', 'provisional_export')
+                             and 'precheck' not in p.name)
+            # A named save below corrected/ can have its own smoothed copy.
+            paired = [p/'smoothed' for p in subdirs if (p/'smoothed').is_dir()]
+            for version_folder in (child, *subdirs, *paired):
                 if version_folder.name == 'working' or (child.name.startswith('qa_') and
                     version_folder != child and version_folder.name not in ('interpolated', 'smoothed')):
                     continue
@@ -287,9 +291,10 @@ def _lineage(path, originals, video):
         path = (path.parent/target).resolve()
         if not path.is_file() or _hash(path) != digest:
             return None
-        if info.get('base_metadata_sha256'):
+        metadata_hash = info.get('base_metadata_sha256') or info.get('source_metadata_sha256')
+        if metadata_hash:
             side = path.with_suffix('.json')
-            if not side.is_file() or _hash(side) != info['base_metadata_sha256']:
+            if not side.is_file() or _hash(side) != metadata_hash:
                 return None
     return path
 
@@ -373,9 +378,9 @@ def _latest_edits(candidates, smooth):
             continue
         selected, deleted = _attested(meta)
         sibling = smooth.get(path)
-        if sibling is not None:
-            # A saved QA pair represents the reviewed IDs in this export,
-            # including accepted predictions that required no corrective anchor.
+        if sibling is not None and _meta(sibling).get('review_version') != 'smoothed':
+            # Legacy QA pairs attest every ID. A GUI save also copies untouched
+            # tracks, which must not supersede older edits to those IDs.
             selected.update(_categories(path, fallback))
         if not selected:
             continue
@@ -865,7 +870,8 @@ def source_csvs(version, *, cache_dir=None):
                 pins = {str(i):sorted({int(row['frame']) for row in manual.get('anchors',{}).get(str(i),[])}
                                       | {int(t) for t in manual.get('box_anchors',{}).get(str(i),{})})
                         for i in edit.point_ids}
-                m = dict(m,comparison_bbox_policy=dict(guard=False,smooth=smooth,pinned_frames=pins))
+                m = dict(m, comparison_bbox_policy=dict(guard=False, pinned_frames=pins,
+                    smooth=smooth and not m.get('trajectory_smoothing', {}).get('boxes')))
             elif edit.derive_smoothing:
                 path, m = _smoothed_points(path,m,edit,cache_dir)
             groups.append((path,m,dict.fromkeys(edit.point_ids,edit.category)))

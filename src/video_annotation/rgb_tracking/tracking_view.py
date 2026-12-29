@@ -2,6 +2,9 @@
 from .backends import BACKENDS
 
 
+MODELS = {("Online BootsTAPIR" if key == "bootstapir" else key): key for key in BACKENDS}
+
+
 class TrackingView:
     """Use the same controls for one video, a hand-picked queue or the library."""
 
@@ -46,7 +49,7 @@ class TrackingView:
         self.legacy = control(ttk.Checkbutton(bar, text="Unassigned (legacy)", variable=self.unassigned))
         bar = row(features)
         ttk.Label(bar, text="Model").pack(side="left", padx=(0, 8))
-        self.selector = control(ttk.Combobox(bar, textvariable=self.model, values=(self.auto, *BACKENDS),
+        self.selector = control(ttk.Combobox(bar, textvariable=self.model, values=(self.auto, *MODELS),
                                             state="readonly", width=18))
         self.selector.bind("<<ComboboxSelected>>", lambda _: owner.action(self.select))
         self.box_label = ttk.Label(bar, text="Objects")
@@ -57,7 +60,7 @@ class TrackingView:
         control(ttk.Button(bar, text="Settings…", command=lambda: owner.notebook.select(owner.render_frame)))
         ttk.Label(features, textvariable=self.model_hint, style="Muted.TLabel",
                   wraplength=800).pack(anchor="w", pady=5)
-        ttk.Label(panel, text="Model-generated GT", style="Section.TLabel").pack(anchor="w")
+        ttk.Label(panel, text="Saved model estimates", style="Section.TLabel").pack(anchor="w")
         ttk.Label(panel, text="Workspace  /  data  /  pseudo-ground-truths  /  point_tracks",
                   style="Muted.TLabel", wraplength=840).pack(anchor="w", pady=3)
         bar = row(panel)
@@ -99,7 +102,7 @@ class TrackingView:
         choice = self.model.get()
         try:
             if choice != self.auto:
-                owner.tracker_var.set(choice)
+                owner.tracker_var.set(MODELS[choice])
                 owner.select_tracker()
             owner.category_route_var.set(choice == self.auto)
         finally:
@@ -109,26 +112,34 @@ class TrackingView:
         owner = self.owner
         self.update_library()
         auto = owner.category_route_var.get()
-        self.model.set(self.auto if auto else owner.tracker_var.get())
+        backend = owner.tracker_var.get()
+        boots = not auto and backend == "bootstapir"
+        self.model.set(self.auto if auto else "Online BootsTAPIR" if boots else backend)
         self.selector.configure(state="readonly")
         self.box_model.configure(state="readonly" if auto else "disabled")
         if self.objects.get().startswith("sam"):
             owner.category_sam_var.set(self.objects.get())
         boxes = self.model.get() == "ostrack"
         for key, check in self.features.items():
-            enabled = auto or (key == "object_center") == boxes
+            enabled = (key == "physical") if boots else auto or (key == "object_center") == boxes
             check.configure(state="normal" if enabled else "disabled")
 
-        self.legacy.configure(state="disabled" if boxes else "normal")
+        self.legacy.configure(state="disabled" if boxes or boots else "normal")
         self.model_hint.set(
             "KLT-template tracks planar patches and TAPNext++ tracks 3D points. Saved model preferences take priority. "
             "Choose a single model to override these preferences." if auto else
+            "Online BootsTAPIR follows 3D points in the image. It estimates positions only. "
+            "The model loads when you start tracking." if boots else
             "OSTrack follows boxes. A saved mask can also supply its bounding box." if boxes else
             "Only checked point types will use this model. Choose By feature type to include boxes.")
 
     def selected_categories(self):
         owner = self.owner
         auto = owner.category_route_var.get()
+        if not auto and owner.tracker_var.get() == "bootstapir":
+            if not owner.category_select_vars["physical"].get():
+                raise ValueError("Check 3D points to use Online BootsTAPIR.")
+            return ("physical",)
         boxes = owner.tracker_var.get() == "ostrack"
         selected = [key for key, var in owner.category_select_vars.items()
                     if var.get() and (auto or (key == "object_center") == boxes)]

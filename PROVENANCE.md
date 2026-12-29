@@ -18,6 +18,12 @@ records inspected source revisions; LICENSES/ retains their license notices.
 The SAM3 patch modifies the separately installed upstream source. Review the
 upstream source/model license when obtaining those optional assets.
 
+The Online BootsTAPIR adapter uses the separately installed
+[DeepMind TAPNet](https://github.com/google-deepmind/tapnet) PyTorch implementation
+and causal weights listed in [models.json](models.json). See the
+[TAPNet license](LICENSES/TAPNET.txt). It shares a source checkout with the
+TAPNext++ adapter while keeping model weights and results separate.
+
 No first-party distribution license has been selected in this extraction.
 Upstream notices do not license the first-party application by implication.
 

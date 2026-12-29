@@ -1,5 +1,7 @@
 # Milestones
 
+- 2026-12-28 · Codex and reviewers. Added [Online BootsTAPIR](docs/OPTIONAL_MODELS.md#online-bootstapir) for physical points and [paired correction saves](docs/REVIEW.md) for points and boxes. Review opens and renders each version separately. Fixed reference saving inside nested workspaces and clipped hover help. Tested on three synthetic clips.
+
 - 2026-12-21 · Codex and independent reviewers. Added the illustrated
   [desktop walkthrough](docs/USAGE.md) and [review guide](docs/REVIEW.md).
   The editor offers a workspace picker for empty libraries, restores Track

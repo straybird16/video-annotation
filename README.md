@@ -44,7 +44,11 @@ for a permanent workspace or a custom model folder.
    **Model** on **By feature type** and choose **Start tracking**.
 3. **Review** → **Point tracks**. Choose the KLT track. Press **→** to
    move by the displayed step or **.** to advance one frame. If the point
-   slips, place it back on the detail and choose **Save corrections**.
+   slips, mark the correct position on two frames. **Save both versions**
+   keeps the original, your editable corrections with positions filled in
+   between, and a smoothed copy that holds your marks fixed.
+   Use **Version** to switch between them and **Render selected MP4** to
+   export the one you are viewing.
 4. **Render**. Select the clip, check **Original predictions** and any
    saved versions you want to compare, then **Render selected**.
    Click **Open comparisons** to play the results together.
@@ -58,7 +62,7 @@ check the prediction against the original video.
 | What you want to follow | Start here | Model for automatic tracking |
 | --- | --- | --- |
 | A textured surface moving together | [Planar patches](docs/USAGE.md#place-references) | KLT-template, included |
-| A specific physical landmark | [3D points](docs/USAGE.md#place-references) | [TAPNext++](docs/OPTIONAL_MODELS.md#tapnext) |
+| A specific physical landmark | [3D points](docs/USAGE.md#place-references) | [TAPNext++](docs/OPTIONAL_MODELS.md#tapnext) or [Online BootsTAPIR](docs/OPTIONAL_MODELS.md#online-bootstapir) |
 | An object's location and size | [Object boxes](docs/OSTRACK.md) | [OSTrack](docs/OSTRACK.md#installation) |
 | The outline of an object | [Masks](docs/MASKS.md) | [SAM2.1 or SAM3.1](docs/OPTIONAL_MODELS.md) |
 

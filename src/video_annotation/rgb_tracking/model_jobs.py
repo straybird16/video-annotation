@@ -5,6 +5,7 @@ from dataclasses import dataclass
 import json
 from pathlib import Path
 
+from .backends import NEURAL_POINTS
 from .annotations import read_reference_file, reference_path
 from .category_tracking import CategoryProcessor, ITEM_ERRORS
 from .point_categories import POINT_CATEGORIES, preferred_tracker, subset_reference
@@ -47,6 +48,8 @@ class _SamObjects(CategoryProcessor):
 def _point_paths(video, backend, options, category):
     model = 'similarity' if backend == 'klt' else options.get('motion_model', 'similarity')
     paths = artifact_paths(video, backend, motion_model=model)
+    if backend == "bootstapir":
+        return paths  # 3D points only. _targets protects manual edits.
     default = 'physical' if backend == 'tapnextpp' else 'planar'
     scoped = _under(paths, category)
     # Separate cross-model runs and protect previous mixed-category exports.
@@ -83,7 +86,7 @@ def _targets(paths, backend, video, reference):
     files = [tracks]
     if tracks.suffix == '.csv':
         files.append(tracks.with_suffix('.json'))
-        if backend != 'tapnextpp':
+        if backend not in NEURAL_POINTS:
             files.append(tracks.with_suffix('.quality.csv'))
     elif backend in ('sam21', 'sam31'):
         base = tracks.parent / 'native/composed/points.csv'
@@ -129,6 +132,8 @@ def plan_tracking(processor, videos, categories, *, object_backend='ostrack', os
         raise ValueError('Select at least one feature type to track.')
     auto = isinstance(processor, CategoryProcessor)
     backend = None if auto else processor.backend
+    if backend == 'bootstapir' and set(categories) != {'physical'}:
+        raise ValueError('Online BootsTAPIR supports only 3D points.')
     if backend == 'ostrack':
         if set(categories) != {'object_center'}:
             raise ValueError('OSTrack requires object boxes. Select only Objects.')

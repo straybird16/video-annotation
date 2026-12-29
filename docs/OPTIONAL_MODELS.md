@@ -6,12 +6,13 @@ need for the next step.
 
 | To do this | Choose | Runtime |
 | --- | --- | --- |
+| Follow a physical landmark frame by frame | [Online BootsTAPIR](#online-bootstapir) | Graphics processor by default, main processor optional |
 | Follow a physical landmark | [TAPNext++](#tapnext) | CUDA by default, CPU option |
 | Track a mask from clicks or an exact drawn region | [SAM2.1](#sam21) | CUDA by default, CPU option |
 | Segment an object with text, clicks or a box | [SAM3.1](#sam31) | CUDA with bfloat16 |
 | Follow a rectangle or the bounds of a saved mask | [OSTrack](OSTRACK.md) | Separate `ostrack` environment |
 
-## Shared setup for TAPNext++ and SAM
+## Shared setup for Online BootsTAPIR, TAPNext++ and SAM
 
 Run these commands from the Video Annotation repository root. The examples
 use Git and curl. Keep model sources and weights outside the application
@@ -47,6 +48,46 @@ build. Choose a matching wheel index for your system, such as
 python -m pip install torch==2.10.0 torchvision==0.25.0 \
   --index-url https://download.pytorch.org/whl/cu128
 ```
+
+## Online BootsTAPIR
+
+This model follows one or more physical landmarks as they move in the image.
+“Online” means it can work from past and current frames. It runs locally.
+The model estimates image positions and visibility, without estimating depth.
+It uses the causal BootsTAPIR weights, distinct from original TAPIR and
+TAPNext++. The two adapters share the same **source checkout** only.
+
+1. In **References**, choose **3D point**, click a landmark and save. Each
+   point can start at a different frame.
+2. In **Track**, choose **Online BootsTAPIR**, check **3D points** and
+   click **Start tracking**. Planar patches, boxes and unlabeled points
+   are excluded. **By feature type** retains its existing default trackers.
+3. In **Review → Point tracks**, choose **Online BootsTAPIR**. The estimate
+   retains each reference position and later reappearances. No smoothing is
+   applied on estimation. The saved positions use the displayed video's pixels.
+
+For setup, follow the shared PyTorch instructions above. Use the TAPNet source
+checkout from the next section, pinned to the [revision in models.json](../models.json).
+Skip the TAPNext++ weights. Install these extra dependencies in the active
+environment. For a pip-only install, the toolkit also provides the
+`bootstapir` optional dependency group.
+
+```bash
+python -m pip install einshape==1.0 dm-tree==0.1.10
+```
+
+Place
+[the causal weights](https://storage.googleapis.com/dm-tapnet/bootstap/causal_bootstapir_checkpoint.pt)
+at `checkpoints/bootstapir/causal_bootstapir_checkpoint.pt` under the model
+folder. The loader checks the expected file size and a digital fingerprint
+(SHA-256) on two reads including the exact bytes it loads. A mismatch blocks
+loading. Check the file and storage before trying again.
+
+To estimate all saved physical points from a terminal, run
+`video-annotate process --tracker bootstapir` in your workspace.
+Add `--device cpu` to run on the main processor instead of a compatible
+NVIDIA graphics processor. For an existing estimate, use `--render-only
+--overlay-fps source` to make a preview at the video's frame rate.
 
 ## TAPNext++
 

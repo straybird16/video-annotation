@@ -41,13 +41,15 @@ def review_sources(folder, boxes=False):
         candidates.extend((folder/"categorized/tracks.json", folder/"categorized/native/planar/points.csv",
                            folder/"categorized/native/physical/points.csv"))
     names = {"klt-template": "KLT template", "klt-affine": "KLT affine", "klt": "KLT",
-             "tapnextpp": "TAPNext++", "bootstapir": "BootsTAPIR",
+             "tapnextpp": "TAPNext++", "bootstapir": "Online BootsTAPIR",
              "categorized": "Categorized", "ostrack": "OSTrack"}
     found = {}
     for path in candidates:
         if path.is_file():
             backend, *parts = path.parent.relative_to(folder).parts
             label = " / ".join((names[backend], *parts))
+            if backend == "bootstapir" and label in found:
+                label += " / " + path.name
             if boxes and backend == "categorized":
                 label = "SAM 3.1 boxes" if parts[0] == "sam31" else "SAM 2.1 boxes"
             found[label] = path
@@ -155,7 +157,13 @@ class TrackReview(ttk.Frame if ttk is not None else object):
         self.control(self.source_picker, "readonly")
         self.source_picker.bind("<<ComboboxSelected>>", lambda event: self.action(self.load_current))
         self.button(load, "Reload", self.load_current)
-        self.button(load, "Original", self.load_original)
+        self.version_var = tk.StringVar()
+        self.versions = {}
+        ttk.Label(load, text="Version", style="Section.TLabel").pack(side="left", padx=(8, 2))
+        self.version_picker = ttk.Combobox(load, textvariable=self.version_var, width=14, state="readonly")
+        self.version_picker.pack(side="left", padx=4)
+        self.control(self.version_picker, "readonly")
+        self.version_picker.bind("<<ComboboxSelected>>", lambda event: self.action(self.select_version))
         self.button(load, "Browse…", self.browse)
         self.button(load, "Jump guard…", self.jump_guard)
         self.track_caption = ttk.Label(load, text="Choose saved tracks to review", style="Muted.TLabel",
@@ -308,12 +316,20 @@ class TrackReview(ttk.Frame if ttk is not None else object):
         ttk.Label(save_options, text="Used by Named track and batch outputs").pack(side="left", padx=5)
         actions = ttk.Frame(footer)
         actions.pack(fill="x", pady=4)
-        self.button(actions, "Save corrections", self.save).configure(style="Primary.TButton")
+        both = self.button(actions, "Save both versions", lambda: self.save(both=True))
+        both.configure(style="Primary.TButton")
+        if tooltip is not None:
+            tooltip(both, "save_both", help_text="Save editable corrections between anchors plus a separate copy with less jitter. Manual anchors stay fixed.")
+        self.button(actions, "Save corrections", self.save)
         self.button(actions, "Save as…", self.save_as)
-        self.button(actions, "Render corrected MP4", self.render)
+        self.button(actions, "Render selected MP4", self.render)
+        self.source_speed = tk.BooleanVar(value=True)
+        speed = ttk.Checkbutton(actions, text="Source speed", variable=self.source_speed)
+        speed.pack(side="left", padx=4)
+        self.control(speed)
         self.cancel_button = ttk.Button(actions, text="Cancel task", command=self.cancel.set, state="disabled")
         self.cancel_button.pack(side="left", padx=4)
-        ttk.Label(actions, text="← / →   Step       , / .   One frame       Ctrl+Z   Undo", style="Muted.TLabel").pack(side="right", padx=6)
+        ttk.Label(actions, text="← / →   Step     , / .   One frame", style="Muted.TLabel").pack(side="right", padx=6)
         show_batch = tk.BooleanVar(value=False)
         batch_toggle = ttk.Checkbutton(advanced.body, text='Show batch render / export tools', variable=show_batch)
         batch_toggle.pack(anchor='w', pady=3)
@@ -463,16 +479,28 @@ class TrackReview(ttk.Frame if ttk is not None else object):
         if self.can_leave():
             return self.video_selected(self.owner.controller.video, preferred=requested)
 
-    def load_original(self):
-        if self.loaded_source not in self.sources:
-            raise ValueError("Select a saved model first.")
-        self.load_path(self.sources[self.loaded_source])
+    def select_version(self):
+        model = self.require_model()
+        requested = self.versions[self.version_var.get()]
+        self.version_var.set(next(k for k, p in self.versions.items() if p == self.last_saved_path))
+        if requested == self.last_saved_path or not self.can_leave():
+            return
+        frame, point = int(model.frames[self.frame_index]), self.selected_point()[0]
+        # Preserve a browsed or named pair when comparing it with Original.
+        family = self.versions if requested == self.versions["Original"] else None
+        self.load_path(requested, confirm=False, family=family)
+        if point in self.type_ids:
+            self.point_var.set(str(point))
+        self.seek(frame)
 
     def video_selected(self, video, *, preferred=None):
         """Follow the shared video browser without leaving stale tracks visible."""
         from ..common.source_paths import video_key
-        from .publication import preferred_tracks
+        from .review_versions import correction_for
         folder = ROOT/"data/pseudo-ground-truths/point_tracks"/video_key(video)
+        self.versions = {}
+        self.version_var.set("")
+        self.version_picker.configure(values=())
         self.sources = review_sources(folder, self.boxes)
         self.source_picker.configure(values=tuple(self.sources))
         preferred = preferred or self.loaded_source
@@ -487,7 +515,7 @@ class TrackReview(ttk.Frame if ttk is not None else object):
         self.anchor_frames = []
         self.anchors.delete(0, 'end')
         self.canvas.delete('all')
-        self.path_var.set(f'Selected: {video}')
+        self.path_var.set(f'Selected: {Path(video).name}')
         self.track_caption.configure(text="Choose saved tracks to review")
         if self.loaded_source:
             base = self.sources[self.loaded_source]
@@ -496,7 +524,7 @@ class TrackReview(ttk.Frame if ttk is not None else object):
                 name = "corrected/points.csv"
             def load_saved():
                 try:
-                    path = preferred_tracks(base, name=name)
+                    path = correction_for(base, name)
                     if path != base:
                         return self.load_path(path, confirm=False)
                 except (OSError, ValueError, KeyError) as error:
@@ -520,7 +548,7 @@ class TrackReview(ttk.Frame if ttk is not None else object):
         if filename:
             self.load_path(filename)
 
-    def load_path(self, path, *, confirm=True):
+    def load_path(self, path, *, confirm=True, family=None):
         if self.busy or getattr(self.owner.controller, "busy", False):
             raise ValueError("Wait for processing or cancel it first")
         if confirm and not self.can_leave():
@@ -547,6 +575,11 @@ class TrackReview(ttk.Frame if ttk is not None else object):
         for identity, category in _point_categories(model.metadata).items():
             group = "Object" if self.boxes else REFERENCE_TYPES[category]
             groups.setdefault(group, []).append(identity)
+        from .review_versions import review_versions
+        name = self.track_name.get().strip() or "corrected/points.csv"
+        if name == "corrected/tracks.json" and path.suffix.lower() == ".csv":
+            name = "corrected/points.csv"
+        versions = family or review_versions(model, name)
         cache = FrameCache(model.video, source)
         try:
             cache.get(int(model.frames[0]))
@@ -568,7 +601,11 @@ class TrackReview(ttk.Frame if ttk is not None else object):
             self.after_cancel(self._seek_after)
             self._seek_after = None
         self.loading = True
-        self.loaded_source = next((label for label, base in self.sources.items() if base == model.public_tracks), "")
+        self.versions = versions
+        self.version_picker.configure(values=tuple(versions))
+        version = next(k for k, p in versions.items() if p == path)
+        self.version_var.set(version)
+        self.loaded_source = next((label for label, base in self.sources.items() if base == versions['Original']), "")
         self.source_var.set(self.loaded_source)
         self.feature_ids = groups
         self.point_var.set("")
@@ -577,12 +614,13 @@ class TrackReview(ttk.Frame if ttk is not None else object):
         self.join_var.set("" if model.join_frame is None else str(model.join_frame))
         self.slider.configure(from_=int(model.frames[0]), to=int(model.frames[-1]))
         self.loading = False
-        self.path_var.set(f"Opened: {path}\nOriginal: {model.public_tracks}")
-        version = "Saved corrections" if model.output else "Model-generated"
-        self.track_caption.configure(text=f"{version}  ·  {model.video.name}")
+        def short_path(file):
+            return file.relative_to(ROOT) if file.is_relative_to(ROOT) else file.name
+        self.path_var.set(f"Opened: {short_path(path)}\nOriginal: {short_path(versions['Original'])}")
+        self.track_caption.configure(text=model.video.name)
         self.preview_data = model.preview(tail=model.tail, join_frame=model.join_frame)
         self.track_start()
-        tip = self.edit_tip
+        tip = "Smoothed preview. Switch to Interpolated to edit anchors." if version == "Smoothed" else self.edit_tip
         if self.boxes and model.metadata.get("tracker") == "categorized":
             tip += " Box edits leave the original masks intact."
         self.status.set(tip + " " + model.status)
@@ -939,7 +977,10 @@ class TrackReview(ttk.Frame if ttk is not None else object):
                 point = self.drag_xy if selected and self.drag_xy is not None else xy[self.frame_index, point_column]
                 px, py = self.transform.to_canvas(*point)
                 canvas_label(self.canvas, px+9, py-9, text=str(point_id), fill="#ffffff", anchor="sw", font="TkDefaultFont")
-        canvas_label(self.canvas, 8, 8, text=f"Source frame {frame} · track {identity} · {labels[self.frame_index, column]}",
+        origin = labels[self.frame_index, column]
+        if getattr(self.model, "metadata", {}).get("review_version") == "smoothed":
+            origin = "smoothed"
+        canvas_label(self.canvas, 8, 8, text=f"Source frame {frame} · track {identity} · {origin}",
             fill="white", anchor="nw", font="TkDefaultFont")
 
     def load_pose_preview(self):
@@ -969,7 +1010,7 @@ class TrackReview(ttk.Frame if ttk is not None else object):
                 result[identity] = row
         return result
 
-    def save(self, output=None):
+    def save(self, output=None, *, both=False):
         model = self.require_model()
         if output is None:
             from .publication import _name
@@ -978,11 +1019,20 @@ class TrackReview(ttk.Frame if ttk is not None else object):
             base = model.public_tracks
             output = base.parent / _name(name, json_base=base.suffix.lower() == ".json")
         output = Path(output).expanduser().resolve()
+        if getattr(model, "metadata", {}).get("review_version") == "smoothed":
+            raise ValueError("Switch to Interpolated to edit or save corrections")
         existing = output if output.exists() else output.with_suffix(".json")
-        if output != model.public_input and existing.is_file():
+        conflicts = [existing] if output != model.public_input and existing.is_file() else []
+        if both:
+            from .review_versions import check_smoothed_target, save_smoothed
+            from .annotations import sequence_id
+            smooth = check_smoothed_target(output)
+            if smooth.exists():
+                conflicts.append(smooth)
+        if conflicts:
             if not messagebox.askyesno(
-                    "Replace saved corrections?", "These edits will replace a different saved version.",
-                    detail=f"{existing}\n\nChoose No to keep it and use Save as… to make a new copy.",
+                    "Replace saved corrections?", "These edits will replace saved versions.",
+                    detail="\n".join(map(str, conflicts)) + "\n\nChoose No to keep them and use a new track name.",
                     parent=self, icon="warning", default="no"):
                 self.status.set("Save cancelled. Your edits are still open.")
                 return None
@@ -990,13 +1040,19 @@ class TrackReview(ttk.Frame if ttk is not None else object):
         tail, join = self.tail_options()
         frame, point = int(model.frames[self.frame_index]), self.selected_point()[0]
         output = model.save(output=output, tail=tail, join_frame=join)
+        if both:
+            try:
+                save_smoothed(output, sequence_id(model.video))
+            except Exception as error:
+                raise ValueError(f"Interpolated saved, smoothing failed: {error}") from error
         # Reopen the saved artifact so the view and the next save share the
         # same immutable base while retaining the selected source frame/point.
         self.load_path(output, confirm=False)
         if point in self.model.active_point_ids:
             self.point_var.set(str(point))
         self.seek(frame)
-        self.status.set(f"Saved corrections: {output}. " + self.model.status)
+        self.status.set(("Saved Interpolated and Smoothed. Choose Version to compare or render." if both
+                         else "Saved corrections.") + " " + self.model.status)
         return Path(output)
 
     def save_as(self):
@@ -1010,6 +1066,11 @@ class TrackReview(ttk.Frame if ttk is not None else object):
     def render(self):
         model = self.require_model()
         settings = self.render_snapshot()
+        if hasattr(self, "source_speed"):
+            if self.source_speed.get():
+                settings["fps"] = None
+            # Review renders a single selected file. Batch render handles separate category views.
+            settings["render_options"]["category_videos"] = False
         # Unchanged predictions can render directly; saved corrections preserve
         # fitted H on unchanged rows and invalidate only changed geometry.
         tracks = self.save() if self.dirty else Path(self.last_saved_path or model.input_tracks)
@@ -1022,7 +1083,7 @@ class TrackReview(ttk.Frame if ttk is not None else object):
             from .render import render_tracks
             return render_tracks(tracks, output, **settings,
                 cancel=self.cancel.is_set, progress=lambda message: self.events.put(("progress", message)))
-        self.launch_output(work, f"Rendering corrected MP4: {output}")
+        self.launch_output(work, f"Rendering {output.name}…")
 
     def render_snapshot(self):
         """Validate the current fields on the Tk thread before saving or rendering."""
@@ -1097,7 +1158,11 @@ class TrackReview(ttk.Frame if ttk is not None else object):
                     self.load_path(value['output'],confirm=False)
                     self.status.set(f"Proposal saved: {value['affected_tracks']} tracks cut, {value['discarded_samples']} samples removed. {value['output']}")
                     continue
-                self.status.set(f"Completed: {value['output']}" if kind == "done" else f"Output task stopped: {value}. Saved CSVs are retained.")
+                if kind == "done":
+                    path = Path(value["output"])
+                    self.status.set(f"Completed: {path.relative_to(ROOT) if path.is_relative_to(ROOT) else path.name}")
+                else:
+                    self.status.set(f"Output task stopped: {value}. Saved tracks are retained.")
         except queue.Empty:
             pass
         self._poll_after = self.after(75, self.poll)

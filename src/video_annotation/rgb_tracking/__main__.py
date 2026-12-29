@@ -107,7 +107,7 @@ def parser():
         s.add_argument("--checkpoint", type=Path, help="TAPNext++ checkpoint")
         s.add_argument("--resolution", type=int, choices=(256, 512), default=512 if tap_only else None,
                        help="TAPNext++ image input side (default: 512)")
-        s.add_argument("--device", default="cuda" if tap_only else None, help="TAPNext++ device (default: cuda)")
+        s.add_argument("--device", default="cuda" if tap_only else None, help="TAPNext++ or Online BootsTAPIR device (default: cuda)")
         s.add_argument("--precision", choices=("auto", "none", "float16", "bfloat16"),
                        default="auto" if tap_only else None, help="TAPNext++ precision")
         s.add_argument("--compile", action="store_true", default=False if tap_only else None,
@@ -334,6 +334,16 @@ def tracking_configuration(args):
         options['center_acceleration_limit']=args.max_acceleration
     tap_flags = ("repo", "checkpoint", "resolution", "device", "precision", "compile")
     explicit = ["--" + key.replace("_", "-") for key in tap_flags if getattr(args, key) is not None]
+    if args.tracker == "bootstapir":
+        if category_configuration(args)['enabled']:
+            raise ValueError("Use --tracker bootstapir alone, without --by-category.")
+        if getattr(args, "categories", None) and set(args.categories) != {"physical"}:
+            raise ValueError("Online BootsTAPIR only supports --categories physical.")
+        if args.smoothing_seconds is not None:
+            raise ValueError("--tap-smoothing-seconds is for TAPNext++ only.")
+        if "--device" in explicit:
+            options["device"] = args.device
+            explicit.remove("--device")
     if args.tracker != "tapnextpp" and explicit and not category_configuration(args)['enabled']:
         raise ValueError(f"{' '.join(explicit)} only apply to --tracker tapnextpp")
     tap = dict(repo=args.repo or DEFAULT_REPO, checkpoint=args.checkpoint,
@@ -346,7 +356,7 @@ def tracking_configuration(args):
             field = 'compile' if key == 'compile_model' else key
             if getattr(args, field, None) is None:
                 tap[key] = ROOT/Path(setting) if key in ('repo', 'checkpoint') and setting else setting
-    if args.tracker in ("tapnextpp", "ostrack"):
+    if args.tracker in ("tapnextpp", "bootstapir", "ostrack"):
         canonical = validate_backend_options(args.tracker, options)
     else:
         from .klt import available_options
@@ -478,6 +488,13 @@ def track(args):
         query.update(coordinate_space=DISPLAY_COORDINATE_SPACE,
                      display_rotation_degrees=display_rotation(source))
     reference = validate_reference(query, video, source["width"], source["height"], source=source)
+    if args.tracker == "bootstapir":
+        from .bootstapir import physical_reference
+        if not args.queries:
+            for label in reference["point_labels"]:
+                label["category"] = "physical"
+        reference = physical_reference(reference)
+        require_permission([output.with_suffix(".json")], args.force)
     points, frame = reference["points_xy"], reference["frame"]
     if frame >= source["number_of_frames"]:
         raise ValueError("query frame is outside the video")
@@ -487,11 +504,16 @@ def track(args):
     provenance_seconds = time.perf_counter() - provenance_begin
     setup_seconds = time.perf_counter() - setup_begin
     from .regions import load_patch_regions
-    patch_regions = load_patch_regions(reference, video, tracker.config.patch_radius) if args.tracker != "tapnextpp" and "patches" in reference else None
+    patch_regions = load_patch_regions(reference, video, tracker.config.patch_radius) if args.tracker not in ("bootstapir", "tapnextpp") and "patches" in reference else None
     result = export_tracks(video, points, frame, output, tracker, batch_size=batch_size,
                            max_frames=args.max_frames, provenance=provenance, source=source, patch_regions=patch_regions,
                            point_ids=reference.get("point_ids"), point_frames=reference.get("point_frames"),
                            reacquire_seconds=.5 if args.reacquire_seconds is None else args.reacquire_seconds)
+    if args.tracker == "bootstapir":
+        metadata_path = output.with_suffix(".json")
+        metadata = json.loads(metadata_path.read_text())
+        metadata.update(point_labels=reference["point_labels"], model_category="physical")
+        write_json(metadata_path, metadata)
     result.update(load_seconds=load_seconds, provenance_seconds=provenance_seconds,
                   setup_seconds=setup_seconds)
     if profile:

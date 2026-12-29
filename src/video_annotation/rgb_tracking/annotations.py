@@ -199,7 +199,8 @@ def save_reference(video, frame, points, width, height, patches=None, *, source_
                                             base=mask_base, reference_file=path)
     value['source_root'] = os.path.relpath(collection_root(video, source_root), path.parent)
     from video_annotation.common.validation import require_no_output_references
-    require_no_output_references(value)
+    # Only serialized dependencies matter, even when the workspace itself is under outputs/.
+    require_no_output_references({k: v for k, v in value.items() if k != "_reference_path"})
     metadata = path.with_suffix('.json')
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(path.name + ".partial")

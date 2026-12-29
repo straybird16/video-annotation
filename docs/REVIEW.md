@@ -10,7 +10,7 @@ last correct frame, fix the drift, then inspect a frame between the two.
 
 1. In **Video library…**, open the source clip. Choose **Review → Point tracks**
    for patches and landmarks or **Object tracks → Bounding boxes** for boxes.
-2. Select the **Model** that produced the prediction. **Original** opens the
+2. Select the **Model** that produced the prediction. **Version → Original** opens the
    model output. **Reload** looks for a compatible correction. Use **Browse…**
    for a specific track file. Check the caption before editing.
 3. For points, choose the **Type**. Select **Track ID** and **Track start**.
@@ -66,22 +66,38 @@ setting before saving.
 | Stop track | End at a visible final label or immediately before an occluded final label. |
 
 The reacquisition grace applies to bounded tracks in source seconds.
-TAPNext++ retains native reappearances by default. **Delete anchor** removes
+TAPNext++ and Online BootsTAPIR retain native reappearances by default. **Delete anchor** removes
 a correction. **Delete track** removes the whole ID from the edited result.
 Use **Undo** if you choose the wrong one. For an abrupt jump, [preview a
 cutoff](JUMP_GUARD.md) in a separate version.
 
 ## Save and compare
 
-**Save corrections** writes a separate version beside the original. The
-default path is `corrected/points.csv` or `corrected/tracks.json`. Saving
-again updates the version you're editing. When a different saved correction
-would be replaced, choosing **No** keeps the draft open.
+1. Choose **Save both versions**. This leaves the model output intact and
+   opens **Interpolated**, the editable copy with your anchors and the
+   positions filled in between. The default file is `corrected/points.csv`
+   for point tables or `corrected/tracks.json` for box collections.
+2. Use **Version** to switch between **Original**, **Interpolated** and
+   **Smoothed** at the same frame. The smoothed copy sits in
+   `corrected/smoothed/`. It reduces jitter while keeping the starting
+   positions, manual anchors and visibility gaps. Return to **Interpolated**
+   for further edits.
+3. Choose **Render selected MP4** to create a video of the selected
+   version. Leave **Source speed** checked to use the source's nominal frame
+   rate. Every source frame in the track interval gets one video frame,
+   subject to your rendering limit. This preview does not reproduce variable
+   frame delays. Switch versions and repeat to compare. Rendering a saved
+   version uses its stored positions without another smoothing pass.
+
+For an editable copy only, **Save corrections** or Ctrl+S updates the
+interpolated version. An out-of-date smoothed copy is hidden until you save
+both again. When asked about replacing another saved correction, choose
+**No** to keep your draft open.
 
 - Use **Save as…** to keep an alternative. For repeatable batch exports,
   choose **Named track** in the expanded options and use the same relative
   name for each video.
-- **Render corrected MP4** can save pending edits. To inspect only saved
+- **Render selected MP4** can save pending edits. To inspect only saved
   versions, use [Render](USAGE.md#compare-saved-tracks).
 - Keep each track with its sidecars, original and linked assets. See
   [file formats](FORMATS.md#predictions-and-corrections).

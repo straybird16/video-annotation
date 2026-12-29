@@ -26,6 +26,14 @@ Existing predictions stop a tracking run unless you pass `--force`. Replacing
 a prediction can invalidate [saved corrections](REVIEW.md). Keep the original
 and its linked edits together when you need to preserve a reviewed version.
 
+To follow only physical landmarks with
+[Online BootsTAPIR](OPTIONAL_MODELS.md#online-bootstapir), use the model directly.
+It skips other feature types and keeps the saved starting frame of each point.
+
+```bash
+video-annotate process --source-dir data/videos/rgb/demo --tracker bootstapir
+```
+
 ## Route by feature type
 
 Choose `--by-category` to process selected labels. This example includes
